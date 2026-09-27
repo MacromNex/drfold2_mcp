@@ -24,39 +24,37 @@
 - Python 3.11 (tested and verified)
 - CUDA (optional, for GPU acceleration)
 
-### Installation
+### Quick Setup
 
-The following commands were tested and verified to work:
+The easiest way to set up the environment is using the provided setup script:
 
 ```bash
-# Navigate to the MCP directory
 cd drfold2_mcp
-
-# Step 1: Create the conda environment
-mamba create -p ./env python=3.11 pip -y
-
-# Step 2: Activate the environment
-eval "$(mamba shell hook --shell bash)" && mamba activate ./env
-
-# Step 3: Install core dependencies
-pip install torch numpy scipy biopython loguru click pandas tqdm
-
-# Step 4: Install FastMCP with force reinstall
-pip install --force-reinstall --no-cache-dir fastmcp
-
-# Step 5: Download DRfold2 models and compile Arena
-cd repo/DRfold2
-bash install.sh
-cd Arena
-make Arena
-cd ../../
+bash quick_setup.sh
 ```
 
-### Optional: OpenMM Installation for Structure Refinement
+This will automatically create the environment, install all dependencies, and build DRfold2.
+
+### Manual Installation (Alternative)
+
+If you prefer manual installation:
 
 ```bash
-# Install OpenMM for molecular dynamics refinement
+# Create conda environment
+mamba create -p ./env python=3.11 pip -y
 mamba activate ./env
+
+# Install core dependencies
+pip install torch numpy scipy biopython loguru click pandas tqdm
+
+# Install FastMCP
+pip install --force-reinstall --no-cache-dir fastmcp
+
+# Build DRfold2
+cd repo/DRfold2 && bash install.sh
+cd Arena && make Arena && cd ../..
+
+# Optional: Install OpenMM for structure refinement
 mamba install -c conda-forge openmm -y
 ```
 
