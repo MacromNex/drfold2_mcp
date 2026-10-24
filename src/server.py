@@ -27,7 +27,7 @@ from loguru import logger
 try:
     from basic_prediction import run_basic_prediction
     from structure_refinement import run_structure_refinement
-    from model_inference import run_model_inference
+    from model_inference import run_model_inference as _run_model_inference
     from ensemble_prediction import run_ensemble_prediction
 
     # Import shared library functions
@@ -43,6 +43,28 @@ except ImportError as e:
 
 # Create MCP server
 mcp = FastMCP("DRfold2")
+
+MODEL_CONFIGS = {"cfg_95", "cfg_96", "cfg_97", "cfg_99"}
+
+
+def _error(message: str, **details) -> dict:
+    return {"status": "error", "error": message, **details}
+
+
+def _validate_model_config(model_config: str) -> None:
+    if model_config not in MODEL_CONFIGS:
+        raise ValueError(
+            f"Unsupported model_config {model_config!r}; "
+            f"expected one of {sorted(MODEL_CONFIGS)}"
+        )
+
+
+def _require_successful_result(result: dict) -> str | None:
+    if result.get("success"):
+        return None
+    nested = result.get("result", {})
+    detail = nested.get("error") or result.get("error") or "operation failed"
+    return str(detail)
 
 # ==============================================================================
 # Job Management Tools (for async operations)
@@ -147,6 +169,7 @@ def predict_rna_structure(
         return {"status": "error", "error": "DRfold2 scripts not available"}
 
     try:
+        _validate_model_config(model_config)
         result = run_basic_prediction(
             input_file=input_file,
             output_file=output_file,
@@ -155,6 +178,9 @@ def predict_rna_structure(
                 "use_mock": use_mock
             }
         )
+        failure = _require_successful_result(result)
+        if failure or not result.get("output_file"):
+            return _error(failure or "Prediction did not produce a structure file")
 
         return {
             "status": "success",
@@ -202,6 +228,8 @@ def refine_rna_structure(
         return {"status": "error", "error": "DRfold2 scripts not available"}
 
     try:
+        if steps <= 0:
+            raise ValueError("steps must be a positive integer")
         result = run_structure_refinement(
             input_file=input_file,
             output_file=output_file,
@@ -210,6 +238,9 @@ def refine_rna_structure(
                 "use_mock": use_mock
             }
         )
+        failure = _require_successful_result(result)
+        if failure or not result.get("output_file"):
+            return _error(failure or "Refinement did not produce a structure file")
 
         return {
             "status": "success",
@@ -256,15 +287,19 @@ def run_model_inference(
         return {"status": "error", "error": "DRfold2 scripts not available"}
 
     try:
-        result = run_model_inference(
+        _validate_model_config(model_config)
+        result = _run_model_inference(
             input_file=input_file,
             output_dir=output_dir,
             config={
                 "model_config": model_config,
-                "analyze": analyze_output,
+                "analyze_output": analyze_output,
                 "use_mock": use_mock
             }
         )
+        failure = _require_successful_result(result)
+        if failure or not result.get("output_dir"):
+            return _error(failure or "Model inference did not produce an output directory")
 
         return {
             "status": "success",
@@ -456,7 +491,7 @@ def validate_rna_fasta(file_path: str) -> dict:
             "sequences": []
         }
 
-        for name, seq in sequences:
+        for name, seq in sequences.items():
             seq_info = {
                 "name": name,
                 "length": len(seq),
@@ -464,13 +499,10 @@ def validate_rna_fasta(file_path: str) -> dict:
                 "issues": []
             }
 
-            # Validate RNA sequence
-            try:
-                validation_result = validate_rna_sequence(seq)
-                seq_info.update(validation_result)
-            except Exception as e:
-                seq_info["valid"] = False
-                seq_info["issues"].append(str(e))
+            is_valid = validate_rna_sequence(seq)
+            seq_info["valid"] = is_valid
+            if not is_valid:
+                seq_info["issues"].append("Sequence contains non-RNA characters")
 
             results["sequences"].append(seq_info)
 
