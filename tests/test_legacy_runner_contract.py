@@ -18,6 +18,8 @@ RUNNERS = (
     "tests/simple_integration_test.py",
     "tests/test_full_workflow.py",
     "tests/test_server.py",
+    "tests/test_server_direct.py",
+    "tests/test_mcp_tools.py",
     "tests/run_integration_tests.py",
 )
 
