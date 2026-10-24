@@ -138,6 +138,21 @@ except ImportError:
         except Exception:
             return False
 
+try:
+    from drfold2_pipeline import (
+        PipelineError,
+        cluster_prediction_files,
+        run_command,
+        run_relaxation_pipeline,
+    )
+except ImportError:
+    from .drfold2_pipeline import (
+        PipelineError,
+        cluster_prediction_files,
+        run_command,
+        run_relaxation_pipeline,
+    )
+
 # ==============================================================================
 # Ensemble-Specific Functions
 # ==============================================================================
@@ -336,51 +351,66 @@ def _run_drfold2_ensemble(
     input_file: Path, dirs: Dict[str, Path], config: Dict, drfold2_status: Dict
 ) -> List[Path]:
     """Run actual DRfold2 ensemble prediction if models are available."""
-    generated_files = []
+    repo_path = Path(drfold2_status["repo_path"])
+    available_models = drfold2_status.get("available_models", [])
+    device = config["device"]
+    max_models = int(config["max_models"])
+    timeout = float(config.get("timeout", 600))
+    input_file = input_file.resolve()
 
-    try:
-        repo_path = Path(drfold2_status["repo_path"])
-        available_models = drfold2_status.get("available_models", [])
-        device = config["device"]
-        max_models = config["max_models"]
-
-        # Limit to available models
-        models_to_use = available_models[:max_models]
-
-        for i, model_config in enumerate(models_to_use):
-            print(f"Running model {i+1}/{len(models_to_use)}: {model_config}")
-
-            # Run individual model
-            dlmain = repo_path / model_config / "test_modeldir.py"
-            mdir = repo_path / "model_hub" / model_config
-            output_prefix = dirs['rets'] / f"{model_config}_"
-
-            if not dlmain.exists() or not mdir.exists():
-                continue
-
-            cmd = [
-                sys.executable, str(dlmain), device,
-                str(input_file), str(output_prefix), str(mdir)
-            ]
-
-            result = subprocess.run(
-                cmd, cwd=str(repo_path), capture_output=True,
-                text=True, timeout=config.get("timeout", 600)
+    models_to_use = available_models[:max_models]
+    for index, model_config in enumerate(models_to_use, start=1):
+        print(f"Running model {index}/{len(models_to_use)}: {model_config}")
+        inference_script = repo_path / model_config / "test_modeldir.py"
+        model_dir = repo_path / "model_hub" / model_config
+        output_prefix = dirs["rets"] / f"{model_config}_"
+        if not inference_script.is_file() or not model_dir.is_dir():
+            print(f"Warning: model files are missing for {model_config}")
+            continue
+        try:
+            run_command(
+                [
+                    sys.executable,
+                    inference_script,
+                    device,
+                    input_file,
+                    output_prefix,
+                    model_dir,
+                ],
+                cwd=repo_path,
+                timeout=timeout,
+                label=f"DRfold2 inference ({model_config})",
             )
+        except PipelineError as exc:
+            print(f"Warning: {exc}")
 
-            if result.returncode == 0:
-                # Look for generated files and create a structure
-                output_file = dirs['relax'] / f"ensemble_model_{i+1}.pdb"
-
-                # For now, generate mock since full pipeline is complex
-                if generate_mock_pdb("ENSEMBLE", output_file):
-                    generated_files.append(output_file)
-
-        return generated_files
-
-    except Exception as e:
-        print(f"Ensemble prediction failed: {e}")
+    ret_files = sorted(dirs["rets"].glob("*.ret"))
+    if not ret_files:
+        print("No DRfold2 prediction files were generated")
         return []
+
+    clusters = cluster_prediction_files(
+        repo_path, dirs["rets"], dirs["folds"], timeout
+    )
+    generated_files = []
+    for index, cluster in enumerate(clusters[:max_models], start=1):
+        try:
+            generated_files.append(
+                run_relaxation_pipeline(
+                    repo_path=repo_path,
+                    fasta_file=input_file,
+                    ret_dir=dirs["rets"],
+                    fold_dir=dirs["folds"],
+                    relax_dir=dirs["relax"],
+                    cluster=cluster,
+                    index=index,
+                    output_name=f"ensemble_model_{index}.pdb",
+                    timeout=timeout,
+                )
+            )
+        except PipelineError as exc:
+            print(f"Warning: cluster {index} failed: {exc}")
+    return generated_files
 
 # ==============================================================================
 # CLI Interface
