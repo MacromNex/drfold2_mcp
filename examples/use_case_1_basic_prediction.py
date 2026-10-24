@@ -15,8 +15,8 @@ Example:
 import os
 import sys
 import argparse
-import tempfile
 import shutil
+import subprocess
 from pathlib import Path
 
 # Add DRfold2 to path
@@ -42,7 +42,6 @@ def run_basic_prediction(fasta_file, output_dir, device="cpu"):
     try:
         import torch
         import numpy as np
-        from subprocess import Popen, PIPE, STDOUT
 
         # Set device
         if device == "cuda" and not torch.cuda.is_available():
@@ -75,14 +74,21 @@ def run_basic_prediction(fasta_file, output_dir, device="cpu"):
 
         # Step 1: Generate e2e and geo files
         print("Step 1: Generating end-to-end and geometry prediction files...")
-        cmd = f'python {dlmain} {device} {fasta_file} {ret_dir}/{dlexp}_ {mdir}'
+        cmd = [
+            sys.executable,
+            dlmain,
+            device,
+            fasta_file,
+            os.path.join(ret_dir, f"{dlexp}_"),
+            mdir,
+        ]
         print(f"Running: {cmd}")
 
-        p = Popen(cmd, shell=True, stdin=PIPE, stdout=PIPE, stderr=STDOUT, cwd=exp_dir)
-        output, error = p.communicate()
-
-        if p.returncode != 0:
-            print(f"Error in step 1: {output.decode() if output else 'Unknown error'}")
+        result = subprocess.run(
+            cmd, cwd=exp_dir, capture_output=True, text=True
+        )
+        if result.returncode != 0:
+            print(f"Error in step 1: {result.stderr or result.stdout}")
             return False
 
         # Mark generation as done
@@ -103,23 +109,44 @@ def run_basic_prediction(fasta_file, output_dir, device="cpu"):
         # Find ret files
         rets = [f for f in os.listdir(ret_dir) if f.endswith('.ret')]
         rets = [os.path.join(ret_dir, f) for f in rets]
-        ret_str = ' '.join(rets)
-
         if not rets:
             print("Error: No .ret files found. Model inference may have failed.")
             return False
 
         # Selection
-        cmd = f'python {selpython} {fasta_file} {config_sel} {save_prefix} {ret_str}'
+        cmd = [
+            sys.executable,
+            selpython,
+            fasta_file,
+            config_sel,
+            save_prefix,
+            *rets,
+        ]
         print(f"Running selection: {cmd}")
-        p = Popen(cmd, shell=True, stdin=PIPE, stdout=PIPE, stderr=STDOUT, cwd=exp_dir)
-        output, error = p.communicate()
+        result = subprocess.run(
+            cmd, cwd=exp_dir, capture_output=True, text=True
+        )
+        if result.returncode != 0:
+            print(f"Error in selection: {result.stderr or result.stdout}")
+            return False
 
         # Optimization
-        cmd = f'python {optpython} {fasta_file} {optsaveprefix} {ret_dir} {save_prefix} {foldconfig}'
+        cmd = [
+            sys.executable,
+            optpython,
+            fasta_file,
+            optsaveprefix,
+            ret_dir,
+            save_prefix,
+            foldconfig,
+        ]
         print(f"Running optimization: {cmd}")
-        p = Popen(cmd, shell=True, stdin=PIPE, stdout=PIPE, stderr=STDOUT, cwd=exp_dir)
-        output, error = p.communicate()
+        result = subprocess.run(
+            cmd, cwd=exp_dir, capture_output=True, text=True
+        )
+        if result.returncode != 0:
+            print(f"Error in optimization: {result.stderr or result.stdout}")
+            return False
 
         # Step 3: Structure relaxation with Arena
         print("Step 3: Performing structure relaxation...")
@@ -142,12 +169,13 @@ def run_basic_prediction(fasta_file, output_dir, device="cpu"):
             shutil.copy2(cgpdb, savepdb)
             print(f"Coarse-grained model saved to: {savepdb}")
         else:
-            cmd = f'{arena} {cgpdb} {savepdb} 7'
+            cmd = [arena, cgpdb, savepdb, "7"]
             print(f"Running relaxation: {cmd}")
-            p = Popen(cmd, shell=True, stdin=PIPE, stdout=PIPE, stderr=STDOUT, cwd=exp_dir)
-            output, error = p.communicate()
+            result = subprocess.run(
+                cmd, cwd=exp_dir, capture_output=True, text=True
+            )
 
-            if os.path.isfile(savepdb):
+            if result.returncode == 0 and os.path.isfile(savepdb):
                 print(f"Relaxed structure saved to: {savepdb}")
             else:
                 print("Warning: Arena relaxation failed, using coarse-grained model")

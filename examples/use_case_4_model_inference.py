@@ -15,6 +15,7 @@ Example:
 import os
 import sys
 import argparse
+import subprocess
 from pathlib import Path
 
 # Add DRfold2 to path
@@ -34,7 +35,6 @@ def run_model_inference(fasta_file, output_dir, model_config="cfg_95", device="c
     try:
         import torch
         import numpy as np
-        from subprocess import Popen, PIPE, STDOUT
 
         # Set device
         if device == "cuda" and not torch.cuda.is_available():
@@ -82,16 +82,22 @@ def run_model_inference(fasta_file, output_dir, model_config="cfg_95", device="c
         print(f"Output prefix: {output_prefix}")
 
         # Run inference
-        cmd = f'python {dlmain} {device} {fasta_file} {output_prefix} {mdir}'
+        cmd = [
+            sys.executable,
+            dlmain,
+            device,
+            fasta_file,
+            output_prefix,
+            mdir,
+        ]
         print(f"Command: {cmd}")
 
-        p = Popen(cmd, shell=True, stdin=PIPE, stdout=PIPE, stderr=STDOUT, cwd=exp_dir)
-        output, error = p.communicate()
-
-        if p.returncode != 0:
+        result = subprocess.run(
+            cmd, cwd=exp_dir, capture_output=True, text=True
+        )
+        if result.returncode != 0:
             print(f"Error running model inference:")
-            if output:
-                print(output.decode())
+            print(result.stderr or result.stdout)
             return False
 
         print("Model inference completed successfully!")
