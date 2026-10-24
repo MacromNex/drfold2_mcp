@@ -116,41 +116,66 @@ def prepare_pdb_for_openmm(input_file: Path, output_file: Path) -> bool:
         with open(input_file, 'r') as f:
             lines = f.readlines()
 
-        # Find residue numbers
-        residue_nums = []
+        # Find residue numbers and atom names using fixed PDB columns.
+        residue_atoms: Dict[int, set[str]] = {}
         for line in lines:
-            if line.startswith('ATOM'):
-                parts = line.split()
-                if len(parts) >= 6:
-                    residue_nums.append(int(parts[5]))
+            if line.startswith("ATOM"):
+                try:
+                    res_num = int(line[22:26])
+                except (ValueError, IndexError):
+                    continue
+                residue_atoms.setdefault(res_num, set()).add(
+                    line[12:16].strip()
+                )
 
-        if not residue_nums:
+        if not residue_atoms:
             return False
 
-        residue_nums = sorted(set(residue_nums))
-        first_res, last_res = residue_nums[0], residue_nums[-1]
+        residue_nums = sorted(residue_atoms)
+        # A usable 5' residue must contain O5'. Crystal structures sometimes
+        # leave a dangling O3' as a separate leading residue.
+        complete_residues = [
+            res_num
+            for res_num in residue_nums
+            if "O5'" in residue_atoms[res_num]
+        ]
+        if not complete_residues:
+            return False
+
+        first_res = complete_residues[0]
+        last_res = residue_nums[-1]
+        skipped_leading = {
+            res_num for res_num in residue_nums if res_num < first_res
+        }
 
         # Process lines
         output_lines = []
         for line in lines:
-            if line.startswith('ATOM'):
-                parts = line.split()
-                if len(parts) >= 6:
-                    atom_name = parts[2]
-                    res_num = int(parts[5])
+            if line.startswith("ATOM"):
+                try:
+                    atom_name = line[12:16].strip()
+                    res_num = int(line[22:26])
+                except (ValueError, IndexError):
+                    continue
+                if res_num in skipped_leading:
+                    continue
 
-                    # Skip certain problematic atoms
-                    if ("P" in atom_name and res_num == first_res) or ("H" in atom_name):
-                        continue
+                chars = list(line)
+                if len(chars) >= 20 and res_num == first_res:
+                    chars[18:20] = [chars[19], "5"]
+                elif len(chars) >= 20 and res_num == last_res:
+                    chars[18:20] = [chars[19], "3"]
+                modified_line = "".join(chars)
 
-                    # Modify terminal residue names for OpenMM
-                    modified_line = line
-                    if res_num == first_res and len(line) > 19:
-                        modified_line = line[:17] + "5" + line[18:]
-                    elif res_num == last_res and len(line) > 19:
-                        modified_line = line[:17] + "3" + line[18:]
+                # The complete 5' phosphate and hydrogens are incompatible with
+                # OpenMM's standard RNA terminal templates.
+                is_first_phosphate = res_num == first_res and (
+                    atom_name == "P" or atom_name.startswith("OP")
+                )
+                if is_first_phosphate or "H" in atom_name:
+                    continue
 
-                    output_lines.append(modified_line)
+                output_lines.append(modified_line)
             else:
                 output_lines.append(line)
 
@@ -382,6 +407,16 @@ def run_structure_refinement(
 
     # Create output directory
     output_file.parent.mkdir(parents=True, exist_ok=True)
+
+    steps = int(config.get("steps", 1000))
+    if steps <= 0:
+        raise ValueError("steps must be a positive integer")
+    config["steps"] = steps
+
+    if not pdb_info.get("atoms") or not pdb_info.get("has_rna"):
+        raise ValueError(
+            "Refinement input must be a non-empty RNA PDB with ATOM records"
+        )
 
     result_data = {
         "input_info": pdb_info,
