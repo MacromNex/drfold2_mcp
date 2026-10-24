@@ -30,6 +30,9 @@ class SetupDocsContractTest(unittest.TestCase):
         self.assertIn("git clone", script)
         self.assertIn(DRFOLD2_COMMIT, script)
         self.assertIn("requirements.txt", script)
+        self.assertIn("curl --fail", script)
+        self.assertIn("md5sum -c", script)
+        self.assertLess(script.index("md5sum -c"), script.index("tar -x"))
         self.assertNotIn("if [ -d repo/DRfold2 ]; then", script)
         self.assertIn('echo "Setup complete for DRFold2 MCP!"', script)
 
