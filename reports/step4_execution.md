@@ -166,7 +166,8 @@ The script reaches the model loading phase but fails because the essential model
 The main issue preventing successful execution is the failure to download model weights due to SSL certificate problems:
 
 ```bash
-wget https://zhanggroup.org.com/DRfold2/res/model_hub.tar.gz
+wget https://zhanggroup.org/DRfold2/res/model_hub.tar.gz
+echo "6129d55397f1c5dd8604f90db59297d9  model_hub.tar.gz" | md5sum -c -
 # Results in: OpenSSL: error:0A000438:SSL routines::tlsv1 alert internal error
 ```
 

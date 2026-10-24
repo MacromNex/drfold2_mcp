@@ -33,7 +33,10 @@ cd drfold2_mcp
 bash quick_setup.sh
 ```
 
-This will automatically create the environment, install all dependencies, and build DRfold2.
+This creates the environment from the pinned requirements, checks out DRfold2
+commit `3667d6ac44c5b14cff94c36e0371224acb2cdae5`, installs and verifies the
+model archive, pins Arena, and builds the executable. The script exits nonzero
+instead of reporting success if any required source, model, or build step fails.
 
 ### Manual Installation (Alternative)
 
@@ -44,15 +47,24 @@ If you prefer manual installation:
 mamba create -p ./env python=3.11 pip -y
 mamba activate ./env
 
-# Install core dependencies
-pip install torch numpy scipy biopython loguru click pandas tqdm
+# Install the pinned runtime
+pip install -r requirements.txt
 
-# Install FastMCP
-pip install --force-reinstall --no-cache-dir fastmcp
+# Fetch the audited upstream source
+git clone https://github.com/leeyang/DRfold2.git repo/DRfold2
+git -C repo/DRfold2 checkout --detach 3667d6ac44c5b14cff94c36e0371224acb2cdae5
 
-# Build DRfold2
-cd repo/DRfold2 && bash install.sh
-cd Arena && make Arena && cd ../..
+# Download and verify the official model archive
+cd repo/DRfold2
+wget https://zhanggroup.org/DRfold2/res/model_hub.tar.gz
+echo "6129d55397f1c5dd8604f90db59297d9  model_hub.tar.gz" | md5sum -c -
+tar -xzvf model_hub.tar.gz
+
+# Build Arena
+git clone https://github.com/pylelab/Arena.git
+git -C Arena checkout --detach 5d57cded5aa6c30410019b28ff8d6a7551fecd79
+make -C Arena Arena
+cd ../..
 
 # Optional: Install OpenMM for structure refinement
 mamba install -c conda-forge openmm -y
@@ -131,10 +143,10 @@ print(f'Found {len(tools)} tools: {list(tools)}')
 Run automated tests to verify functionality:
 
 ```bash
-# Run simple integration tests
+# Run the component/workflow contract suite
 python tests/simple_integration_test.py
 
-# Expected output: 6/6 tests passed (100% pass rate)
+# The command exits nonzero if any contract test fails.
 ```
 
 ## Troubleshooting
@@ -583,13 +595,16 @@ Unable to establish SSL connection.
 ```
 
 **Possible Solutions**:
-1. **Alternative Download Methods**:
+1. **Retry with TLS verification and checksum validation**:
    ```bash
-   # Try with different SSL settings
-   wget --no-check-certificate https://zhanggroup.org.com/DRfold2/res/model_hub.tar.gz
-   # Or use curl with SSL bypass
-   curl -k -L -o model_hub.tar.gz https://zhanggroup.org.com/DRfold2/res/model_hub.tar.gz
+   cd repo/DRfold2
+   wget https://zhanggroup.org/DRfold2/res/model_hub.tar.gz
+   echo "6129d55397f1c5dd8604f90db59297d9  model_hub.tar.gz" | md5sum -c -
+   tar -xzvf model_hub.tar.gz
    ```
+
+   If certificate validation fails, update the local CA bundle or network
+   trust store and retry. Do not disable TLS verification.
 
 2. **Manual Download**: Visit the URL directly in a web browser and download manually
 
