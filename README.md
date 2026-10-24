@@ -37,6 +37,14 @@ This creates the environment from the pinned requirements, checks out DRfold2
 commit `3667d6ac44c5b14cff94c36e0371224acb2cdae5`, installs and verifies the
 model archive, pins Arena, and builds the executable. The script exits nonzero
 instead of reporting success if any required source, model, or build step fails.
+Because the official server and Kaggle mirror serve different archives, the
+model checksum must be paired with the exact source:
+
+```bash
+DRFOLD2_MODEL_ARCHIVE=/path/to/drfold2-models.zip \
+DRFOLD2_MODEL_MD5=6129d55397f1c5dd8604f90db59297d9 \
+bash quick_setup.sh
+```
 
 ### Manual Installation (Alternative)
 
@@ -54,11 +62,19 @@ pip install -r requirements.txt
 git clone https://github.com/leeyang/DRfold2.git repo/DRfold2
 git -C repo/DRfold2 checkout --detach 3667d6ac44c5b14cff94c36e0371224acb2cdae5
 
-# Download and verify the official model archive
+# Download from the official host
 cd repo/DRfold2
-wget https://zhanggroup.org/DRfold2/res/model_hub.tar.gz
-echo "6129d55397f1c5dd8604f90db59297d9  model_hub.tar.gz" | md5sum -c -
+curl --fail --location --proto '=https' \
+  --output model_hub.tar.gz \
+  https://zhanggroup.org/DRfold2/res/model_hub.tar.gz
+sha256sum model_hub.tar.gz
 tar -xzvf model_hub.tar.gz
+
+# If the official binary transfer stalls, use the author-recommended mirror.
+# The Kaggle CLI requires your own API credentials.
+kaggle datasets download -d jaejohn/drfold2 -p .
+echo "6129d55397f1c5dd8604f90db59297d9  drfold2.zip" | md5sum -c -
+python -m zipfile -e drfold2.zip .
 
 # Build Arena
 git clone https://github.com/pylelab/Arena.git
@@ -595,18 +611,31 @@ Unable to establish SSL connection.
 ```
 
 **Possible Solutions**:
-1. **Retry with TLS verification and checksum validation**:
+1. **Retry the official host without disabling TLS**:
    ```bash
    cd repo/DRfold2
-   wget https://zhanggroup.org/DRfold2/res/model_hub.tar.gz
-   echo "6129d55397f1c5dd8604f90db59297d9  model_hub.tar.gz" | md5sum -c -
+   curl --fail --location --proto '=https' \
+     --output model_hub.tar.gz \
+     https://zhanggroup.org/DRfold2/res/model_hub.tar.gz
+   sha256sum model_hub.tar.gz
    tar -xzvf model_hub.tar.gz
    ```
 
    If certificate validation fails, update the local CA bundle or network
    trust store and retry. Do not disable TLS verification.
 
-2. **Manual Download**: Visit the URL directly in a web browser and download manually
+2. **Use the author-recommended Kaggle mirror**:
+
+   `https://www.kaggle.com/datasets/jaejohn/drfold2`
+
+   Verified archive: 1,256,386,639 bytes, MD5
+   `6129d55397f1c5dd8604f90db59297d9`, SHA-256
+   `8c1990526b0d5119429f1ed46db0dafacc614e6ea0a9158f27a30dd06263f0fd`.
+   Download it through the Kaggle CLI or browser, then verify the hash:
+
+   ```bash
+   echo "6129d55397f1c5dd8604f90db59297d9  drfold2.zip" | md5sum -c -
+   ```
 
 3. **Contact Repository**: Open an issue with the DRfold2 maintainers
 
