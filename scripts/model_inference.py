@@ -53,6 +53,39 @@ DEFAULT_CONFIG = {
     "mock_data_size": 1000  # Size of mock tensor data
 }
 
+ALLOWED_PICKLE_GLOBALS = {
+    ("builtins", "bytearray"),
+    ("builtins", "complex"),
+    ("builtins", "frozenset"),
+    ("builtins", "set"),
+    ("numpy", "dtype"),
+    ("numpy", "ndarray"),
+    ("numpy.core.multiarray", "_reconstruct"),
+    ("numpy.core.multiarray", "scalar"),
+    ("numpy.core.numeric", "_frombuffer"),
+    ("numpy._core.multiarray", "_reconstruct"),
+    ("numpy._core.multiarray", "scalar"),
+    ("numpy._core.numeric", "_frombuffer"),
+}
+
+
+class _RestrictedUnpickler(pickle.Unpickler):
+    """Only allow the primitive and NumPy globals used by prediction files."""
+
+    def find_class(self, module: str, name: str):
+        if (module, name) not in ALLOWED_PICKLE_GLOBALS:
+            raise pickle.UnpicklingError(
+                f"disallowed pickle global {module}.{name}"
+            )
+        return super().find_class(module, name)
+
+
+def safe_pickle_load(file_path: Union[str, Path]):
+    """Load a trusted-format prediction file without arbitrary callables."""
+    file_path = Path(file_path)
+    with file_path.open("rb") as handle:
+        return _RestrictedUnpickler(handle, fix_imports=False).load()
+
 # ==============================================================================
 # Path Configuration
 # ==============================================================================
@@ -168,7 +201,11 @@ def generate_mock_inference_data(sequence: str, model_config: str, output_dir: P
 
     return mock_data
 
-def analyze_inference_output(output_dir: Path, model_config: str) -> Dict[str, Any]:
+def analyze_inference_output(
+    output_dir: Path,
+    model_config: str,
+    allowed_files: Optional[set[Path]] = None,
+) -> Dict[str, Any]:
     """Analyze the output files from model inference."""
     analysis = {
         "files_found": [],
@@ -178,7 +215,16 @@ def analyze_inference_output(output_dir: Path, model_config: str) -> Dict[str, A
     }
 
     # Look for output files
-    output_files = list(output_dir.glob(f"{model_config}*"))
+    allowed = (
+        {Path(path).resolve() for path in allowed_files}
+        if allowed_files is not None
+        else None
+    )
+    output_files = [
+        path
+        for path in output_dir.glob(f"{model_config}*")
+        if path.is_file() and (allowed is None or path.resolve() in allowed)
+    ]
     analysis["files_found"] = [f.name for f in output_files]
 
     for file_path in output_files:
@@ -192,8 +238,7 @@ def analyze_inference_output(output_dir: Path, model_config: str) -> Dict[str, A
         # Try to analyze file content
         try:
             if file_path.suffix in ['.ret', '.pkl']:
-                with open(file_path, 'rb') as f:
-                    data = pickle.load(f)
+                data = safe_pickle_load(file_path)
                 file_info["readable"] = True
                 file_info["data_type"] = type(data).__name__
 
@@ -321,6 +366,11 @@ def run_model_inference(
     model_config = config["model_config"]
     model_info = check_model_availability(model_config)
     drfold2_status = check_drfold2_availability()
+    before = {
+        path.resolve(): (path.stat().st_mtime_ns, path.stat().st_size)
+        for path in output_path.glob(f"{model_config}*")
+        if path.is_file()
+    }
 
     result_data = {
         "sequence": sequence,
@@ -360,7 +410,21 @@ def run_model_inference(
 
     # Analyze outputs if requested
     if success and config.get("analyze_output", True):
-        analysis = analyze_inference_output(output_path, model_config)
+        generated_files = {
+            path.resolve()
+            for path in output_path.glob(f"{model_config}*")
+            if path.is_file()
+            and (
+                path.resolve() not in before
+                or (path.stat().st_mtime_ns, path.stat().st_size)
+                != before[path.resolve()]
+            )
+        }
+        analysis = analyze_inference_output(
+            output_path,
+            model_config,
+            allowed_files=generated_files,
+        )
         result_data["output_analysis"] = analysis
         result_data["output_files"] = analysis["files_found"]
 
