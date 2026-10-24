@@ -324,7 +324,8 @@ def submit_ensemble_prediction(
     input_file: str,
     output_dir: Optional[str] = None,
     max_models: int = 4,
-    job_name: Optional[str] = None
+    job_name: Optional[str] = None,
+    use_mock: bool = False
 ) -> dict:
     """
     Submit ensemble RNA structure prediction for background processing.
@@ -348,24 +349,34 @@ def submit_ensemble_prediction(
     Example:
         submit_ensemble_prediction("sequence.fasta", "ensemble_out", max_models=3)
     """
-    script_path = str(SCRIPTS_DIR / "ensemble_prediction.py")
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args={
-            "input": input_file,
-            "output_dir": output_dir,
-            "max_models": max_models
-        },
-        job_name=job_name or f"ensemble_{Path(input_file).stem}"
-    )
+    try:
+        resolved_input = str(Path(input_file).resolve())
+        if not Path(resolved_input).is_file():
+            return _error(f"Input file not found: {resolved_input}")
+        if max_models <= 0:
+            return _error("max_models must be a positive integer")
+        script_path = str(SCRIPTS_DIR / "ensemble_prediction.py")
+        return job_manager.submit_job(
+            script_path=script_path,
+            args={
+                "input": resolved_input,
+                "max_models": max_models,
+                "use_mock": use_mock,
+            },
+            output_dir=output_dir,
+            job_name=job_name or f"ensemble_{Path(resolved_input).stem}",
+        )
+    except Exception as exc:
+        logger.error(f"Ensemble submission failed: {exc}")
+        return _error(str(exc))
 
 @mcp.tool()
 def submit_batch_rna_prediction(
     input_files: List[str],
     output_dir: Optional[str] = None,
     model_config: str = "cfg_95",
-    job_name: Optional[str] = None
+    job_name: Optional[str] = None,
+    use_mock: bool = False
 ) -> dict:
     """
     Submit batch RNA structure prediction for multiple sequences.
@@ -385,24 +396,28 @@ def submit_batch_rna_prediction(
     Example:
         submit_batch_rna_prediction(["seq1.fasta", "seq2.fasta"], "batch_out")
     """
-    script_path = str(SCRIPTS_DIR / "basic_prediction.py")
-
-    # Create a batch processing script call
-    # Note: This would need a batch wrapper script or modification to basic_prediction.py
-    # For now, we'll process the first file and note this limitation
-
-    if not input_files:
-        return {"status": "error", "error": "No input files provided"}
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args={
-            "input": input_files[0],  # Process first file for now
-            "output_dir": output_dir,
-            "model_config": model_config
-        },
-        job_name=job_name or f"batch_{len(input_files)}_sequences"
-    )
+    try:
+        if not input_files:
+            return _error("No input files provided")
+        _validate_model_config(model_config)
+        resolved_inputs = [str(Path(item).resolve()) for item in input_files]
+        missing = [item for item in resolved_inputs if not Path(item).is_file()]
+        if missing:
+            return _error("Input files not found", missing=missing)
+        script_path = str(SCRIPTS_DIR / "batch_prediction.py")
+        return job_manager.submit_job(
+            script_path=script_path,
+            args={
+                "inputs": resolved_inputs,
+                "model": model_config,
+                "use_mock": use_mock,
+            },
+            output_dir=output_dir,
+            job_name=job_name or f"batch_{len(resolved_inputs)}_sequences",
+        )
+    except Exception as exc:
+        logger.error(f"Batch submission failed: {exc}")
+        return _error(str(exc))
 
 @mcp.tool()
 def submit_comprehensive_analysis(
@@ -410,7 +425,8 @@ def submit_comprehensive_analysis(
     output_dir: Optional[str] = None,
     include_refinement: bool = True,
     include_ensemble: bool = True,
-    job_name: Optional[str] = None
+    job_name: Optional[str] = None,
+    use_mock: bool = False
 ) -> dict:
     """
     Submit comprehensive RNA analysis pipeline for background processing.
@@ -436,19 +452,26 @@ def submit_comprehensive_analysis(
     Example:
         submit_comprehensive_analysis("sequence.fasta", "comprehensive_out")
     """
-    # For comprehensive analysis, we'll start with ensemble prediction
-    # as it includes multiple prediction steps
-    script_path = str(SCRIPTS_DIR / "ensemble_prediction.py")
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args={
-            "input": input_file,
-            "output_dir": output_dir,
-            "max_models": 4 if include_ensemble else 1
-        },
-        job_name=job_name or f"comprehensive_{Path(input_file).stem}"
-    )
+    try:
+        resolved_input = str(Path(input_file).resolve())
+        if not Path(resolved_input).is_file():
+            return _error(f"Input file not found: {resolved_input}")
+        script_path = str(SCRIPTS_DIR / "comprehensive_analysis.py")
+        return job_manager.submit_job(
+            script_path=script_path,
+            args={
+                "input": resolved_input,
+                "model": "cfg_95",
+                "include_refinement": include_refinement,
+                "include_ensemble": include_ensemble,
+                "use_mock": use_mock,
+            },
+            output_dir=output_dir,
+            job_name=job_name or f"comprehensive_{Path(resolved_input).stem}",
+        )
+    except Exception as exc:
+        logger.error(f"Comprehensive submission failed: {exc}")
+        return _error(str(exc))
 
 # ==============================================================================
 # Utility Tools
