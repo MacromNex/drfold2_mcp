@@ -60,6 +60,16 @@ class RefinementContractTest(unittest.TestCase):
             )
         self.assertFalse(output.exists())
 
+    def test_real_refinement_rejects_incomplete_rna_residues(self):
+        output = self.temp_dir / "incomplete.pdb"
+        with self.assertRaisesRegex(ValueError, "incomplete RNA residues"):
+            run_structure_refinement(
+                input_file=self.mock_pdb,
+                output_file=output,
+                config={"steps": 10, "use_mock": False},
+            )
+        self.assertFalse(output.exists())
+
     def test_prepare_pdb_uses_terminal_suffixes_and_keeps_rna_atoms(self):
         prepared = self.temp_dir / "prepared.pdb"
         self.assertTrue(prepare_pdb_for_openmm(self.mock_pdb, prepared))

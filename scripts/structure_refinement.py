@@ -38,6 +38,25 @@ DEFAULT_CONFIG = {
     "cleanup_temp": True
 }
 
+RNA_REQUIRED_ATOMS = {
+    "A": {
+        "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'",
+        "N9", "C8", "N7", "C5", "C6", "N6", "N1", "C2", "N3", "C4",
+    },
+    "G": {
+        "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'",
+        "N9", "C8", "N7", "C5", "C6", "O6", "N1", "C2", "N2", "N3", "C4",
+    },
+    "U": {
+        "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'",
+        "N1", "C2", "O2", "N3", "C4", "O4", "C5", "C6",
+    },
+    "C": {
+        "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'",
+        "N1", "C2", "O2", "N3", "C4", "N4", "C5", "C6",
+    },
+}
+
 # ==============================================================================
 # OpenMM Detection and Import
 # ==============================================================================
@@ -106,6 +125,46 @@ def validate_pdb_file(file_path: Path) -> Dict[str, Any]:
         info["issues"].append("No ATOM records found")
 
     return info
+
+def find_incomplete_rna_residues(file_path: Path) -> list[tuple[str, int, str, list[str]]]:
+    """Return retained canonical RNA residues missing required heavy atoms."""
+    chain_residues: Dict[str, Dict[int, Dict[str, Any]]] = {}
+    with open(file_path, "r") as handle:
+        for line in handle:
+            if not line.startswith("ATOM"):
+                continue
+            try:
+                res_num = int(line[22:26])
+            except (ValueError, IndexError):
+                continue
+            residue_name = line[17:20].strip().upper()
+            if residue_name not in RNA_REQUIRED_ATOMS:
+                continue
+            chain = line[21] if len(line) > 21 else "A"
+            residue = chain_residues.setdefault(chain, {}).setdefault(
+                res_num, {"name": residue_name, "atoms": set()}
+            )
+            residue["atoms"].add(line[12:16].strip())
+
+    incomplete = []
+    for chain, residues in chain_residues.items():
+        ordered = sorted(residues)
+        complete_5_prime = [
+            res_num for res_num in ordered if "O5'" in residues[res_num]["atoms"]
+        ]
+        if not complete_5_prime:
+            continue
+        first_res = complete_5_prime[0]
+        for res_num in ordered:
+            if res_num < first_res:
+                continue
+            residue = residues[res_num]
+            missing = RNA_REQUIRED_ATOMS[residue["name"]] - residue["atoms"]
+            if missing:
+                incomplete.append(
+                    (chain, res_num, residue["name"], sorted(missing))
+                )
+    return incomplete
 
 def prepare_pdb_for_openmm(input_file: Path, output_file: Path) -> bool:
     """
@@ -417,6 +476,17 @@ def run_structure_refinement(
         raise ValueError(
             "Refinement input must be a non-empty RNA PDB with ATOM records"
         )
+    if not config.get("use_mock", False):
+        incomplete = find_incomplete_rna_residues(input_file)
+        if incomplete:
+            details = "; ".join(
+                f"{chain}:{res_num} {name} missing {', '.join(missing)}"
+                for chain, res_num, name, missing in incomplete[:5]
+            )
+            raise ValueError(
+                "Refinement input contains incomplete RNA residues: "
+                f"{details}. Complete the structure with Arena before refinement."
+            )
 
     result_data = {
         "input_info": pdb_info,
