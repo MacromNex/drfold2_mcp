@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Union, Dict, Any, List, Optional
 
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+RUNTIME_TMP_ROOT = PROJECT_ROOT / ".pipeline" / "runtime-tmp"
+
+
 def setup_directories(base_dir: Union[str, Path],
                      subdirs: Optional[List[str]] = None) -> Dict[str, Path]:
     """
@@ -151,7 +155,8 @@ def create_temp_directory(prefix: str = "drfold2_mcp_") -> Path:
         Path to temporary directory
     """
     import tempfile
-    temp_dir = Path(tempfile.mkdtemp(prefix=prefix))
+    RUNTIME_TMP_ROOT.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=str(RUNTIME_TMP_ROOT)))
     return temp_dir
 
 

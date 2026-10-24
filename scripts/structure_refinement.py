@@ -38,6 +38,10 @@ DEFAULT_CONFIG = {
     "cleanup_temp": True
 }
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+MCP_ROOT = SCRIPT_DIR.parent
+RUNTIME_TMP_ROOT = MCP_ROOT / ".pipeline" / "runtime-tmp"
+
 RNA_REQUIRED_ATOMS = {
     "A": {
         "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'",
@@ -328,7 +332,10 @@ def refine_structure_with_openmm(
     print(f"Steps: {config['steps']}")
 
     # Create temporary files
-    temp_dir = Path(tempfile.mkdtemp())
+    RUNTIME_TMP_ROOT.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(
+        tempfile.mkdtemp(prefix="structure-refinement-", dir=str(RUNTIME_TMP_ROOT))
+    )
     temp_pdb1 = temp_dir / "prepared.pdb"
     temp_pdb2 = temp_dir / "refined_raw.pdb"
 
