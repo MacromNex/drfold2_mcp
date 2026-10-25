@@ -288,19 +288,17 @@ def validate_config(config):
    Solution: Check file path and permissions
    ```
 
-### Debugging Configuration
+### Inspecting Resolved Configuration
 
-Enable verbose mode to see configuration loading:
-```bash
-python scripts/basic_prediction.py --verbose --input input.fasta
-```
+Use the validated configuration loader to preview effective settings:
 
-Output includes:
-```
-Loading default config: configs/default_config.json
-Loading script config: configs/basic_prediction_config.json
-Applying CLI overrides: {'device': 'cuda'}
-Final configuration: {...}
+```python
+from scripts.basic_prediction import normalize_config
+
+print(normalize_config({
+    "model": {"config": "cfg_97", "device": "cuda"},
+    "processing": {"timeout": 600, "use_mock": True},
+}))
 ```
 
 ### Configuration Schema

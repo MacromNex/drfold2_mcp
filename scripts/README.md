@@ -95,7 +95,7 @@ python scripts/basic_prediction.py \
 ## Shared Library
 
 Common functions are in `scripts/lib/`:
-- `io.py`: File loading/saving (FASTA, JSON, PDB validation)
+- `file_io.py`: File loading/saving (FASTA, JSON, PDB validation)
 - `validation.py`: RNA sequence and PDB validation
 - `utils.py`: General utilities (directories, timing, file info)
 - `drfold2.py`: DRfold2-specific utilities (model detection, availability)

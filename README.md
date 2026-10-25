@@ -285,7 +285,7 @@ else:
 python src/server.py
 
 # Test the server components
-python test_mcp_tools.py
+python tests/test_mcp_tools.py
 ```
 
 ## Available Tools

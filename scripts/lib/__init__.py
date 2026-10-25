@@ -6,7 +6,7 @@ original DRfold2 repository to minimize dependencies while preserving
 essential functionality.
 """
 
-from .io import (
+from .file_io import (
     load_fasta,
     save_fasta,
     load_json,
