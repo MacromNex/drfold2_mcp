@@ -18,9 +18,13 @@ import argparse
 import subprocess
 from pathlib import Path
 
-# Add DRfold2 to path
-repo_path = Path(__file__).parent.parent / "repo" / "DRfold2"
+# Add project scripts and DRfold2 to path
+project_root = Path(__file__).resolve().parent.parent
+repo_path = project_root / "repo" / "DRfold2"
+sys.path.insert(0, str(project_root / "scripts"))
 sys.path.insert(0, str(repo_path))
+
+from model_inference import safe_pickle_load
 
 def run_model_inference(fasta_file, output_dir, model_config="cfg_95", device="cpu"):
     """
@@ -146,10 +150,7 @@ def analyze_model_outputs(output_dir, model_config):
         try:
             print(f"\nExamining {ret_files[0]}:")
 
-            # Try to load as pickle
-            import pickle
-            with open(ret_file, 'rb') as f:
-                data = pickle.load(f)
+            data = safe_pickle_load(ret_file)
 
             print(f"  Data type: {type(data)}")
 

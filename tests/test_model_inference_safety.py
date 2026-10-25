@@ -15,10 +15,13 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
+EXAMPLES = ROOT / "examples"
 TMP_ROOT = Path("/data1024/macromnex/tmp/drfold2_mcp/tests")
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(EXAMPLES))
 
 import model_inference
+import use_case_4_model_inference
 
 
 class EvilPickle:
@@ -80,6 +83,18 @@ class ModelInferenceSafetyTest(unittest.TestCase):
         self.assertEqual(set(loaded), {"coor", "plddt"})
         self.assertEqual(loaded["coor"].shape, (3, 3, 3))
         self.assertTrue(np.isfinite(loaded["plddt"]).all())
+
+    def test_example_analysis_rejects_untrusted_ret_pickle(self):
+        evil_ret = self.temp_dir / "cfg_95_evil.ret"
+        evil_ret.write_bytes(
+            pickle.dumps(EvilPickle(self.sentinel), protocol=4)
+        )
+
+        use_case_4_model_inference.analyze_model_outputs(
+            str(self.temp_dir), "cfg_95"
+        )
+
+        self.assertFalse(self.sentinel.exists())
 
 
 if __name__ == "__main__":
