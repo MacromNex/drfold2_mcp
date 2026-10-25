@@ -95,7 +95,10 @@ time.sleep(args.duration)
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_cancel_is_terminal_and_log_total_is_not_tail_length(self):
-        manager = JobManager(jobs_dir=self.jobs_dir)
+        manager = JobManager(
+            jobs_dir=self.jobs_dir,
+            output_root=self.temp_dir,
+        )
         submitted = manager.submit_job(
             script_path=str(self.sleep_script),
             args={"duration": 5},
@@ -122,7 +125,10 @@ time.sleep(args.duration)
         self.assertGreaterEqual(log["total_lines"], 3)
 
     def test_job_id_must_not_escape_jobs_root(self):
-        manager = JobManager(jobs_dir=self.jobs_dir)
+        manager = JobManager(
+            jobs_dir=self.jobs_dir,
+            output_root=self.temp_dir,
+        )
         outside = self.temp_dir / "outside"
         outside.mkdir()
         (outside / "job.log").write_text("secret\n", encoding="utf-8")
@@ -141,6 +147,7 @@ class MCPJobContractTest(unittest.IsolatedAsyncioTestCase):
         env["TMPDIR"] = str(temp_dir)
         env["PYTHONPYCACHEPREFIX"] = str(temp_dir / "pycache")
         env["DRFOLD2_JOBS_DIR"] = str(temp_dir / "jobs")
+        env["DRFOLD2_OUTPUT_ROOT"] = str(temp_dir)
         parameters = StdioServerParameters(
             command=sys.executable,
             args=[str(SERVER)],
@@ -221,6 +228,24 @@ class MCPJobContractTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(payload.get("status"), "error")
             self.assertNotIn("secret", json.dumps(payload))
+
+    async def test_mcp_output_directory_escape_is_rejected(self):
+        async with self.server_session() as (session, temp_dir):
+            outside = temp_dir.parent / f"{temp_dir.name}-outside"
+            _, payload = await call(
+                session,
+                "submit_ensemble_prediction",
+                {
+                    "input_file": str(FIXTURE),
+                    "output_dir": str(outside),
+                    "max_models": 1,
+                    "use_mock": True,
+                },
+            )
+
+            self.assertEqual(payload.get("status"), "error")
+            self.assertIn("output root", payload.get("error", "").lower())
+            self.assertFalse(outside.exists())
 
 
 if __name__ == "__main__":

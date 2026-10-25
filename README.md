@@ -319,6 +319,21 @@ These tools return a job_id for tracking:
 | `cancel_job` | Cancel running job |
 | `list_jobs` | List all jobs |
 
+Async jobs are bounded and confined by these environment variables:
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `DRFOLD2_JOBS_DIR` | `./jobs` | Job metadata and log root |
+| `DRFOLD2_OUTPUT_ROOT` | `./outputs` | Only resolved output destinations under this root are accepted |
+| `DRFOLD2_MAX_CONCURRENT_JOBS` | `8` | Maximum simultaneously running jobs; additional jobs remain pending |
+| `DRFOLD2_JOB_TIMEOUT_SECONDS` | `3600` | Per-job wall timeout before the process group is terminated |
+| `DRFOLD2_MAX_LOG_BYTES` | `8388608` | Maximum bytes retained from each job's stdout/stderr |
+| `DRFOLD2_MAX_LOG_RESPONSE_BYTES` | `1048576` | Maximum log bytes retained for one `get_job_log` response |
+| `DRFOLD2_MAX_TAIL_LINES` | `10000` | Maximum accepted/returned tail-line count; `tail=0` means this bounded suffix |
+
+Job members and output destinations are checked without following symlinks.
+An `output_dir` that resolves outside `DRFOLD2_OUTPUT_ROOT` is rejected.
+
 ## Workflow Examples
 
 ### Quick Analysis (Sync)
@@ -713,7 +728,8 @@ For large sequences or multiple models:
 - **Clustering results**: Text files with conformation groupings
 
 ### Environment Variables
-None required. All paths are relative to the MCP directory.
+No variables are required for local use. Async job locations and resource limits
+can be overridden with the variables listed under [Job Management](#job-management).
 
 ## Current Status Summary
 

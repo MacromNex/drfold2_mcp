@@ -6,10 +6,13 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
+from collections import deque
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -28,33 +31,188 @@ class JobStatus(Enum):
 
 JOB_ID_PATTERN = re.compile(r"^[0-9a-f]{8}$")
 NEGATIVE_BOOLEAN_FLAGS = {"include_refinement", "include_ensemble"}
+DEFAULT_MAX_CONCURRENT_JOBS = 8
+DEFAULT_JOB_TIMEOUT_SECONDS = 3600
+DEFAULT_MAX_LOG_BYTES = 8 * 1024 * 1024
+DEFAULT_MAX_LOG_RESPONSE_BYTES = 1024 * 1024
+DEFAULT_MAX_LOG_LINE_BYTES = 64 * 1024
+DEFAULT_MAX_TAIL_LINES = 10000
+METADATA_MAX_BYTES = 1024 * 1024
+
+
+def _positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if parsed <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return parsed
+
+
+def _positive_number(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive number")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive number") from exc
+    if parsed <= 0:
+        raise ValueError(f"{name} must be a positive number")
+    return parsed
 
 
 class JobManager:
     """Manage persistent job metadata and isolated child processes."""
 
-    def __init__(self, jobs_dir: Path | None = None):
+    def __init__(
+        self,
+        jobs_dir: Path | None = None,
+        *,
+        output_root: Path | None = None,
+        max_concurrent_jobs: int | None = None,
+        job_timeout_seconds: int | float | None = None,
+        max_log_bytes: int | None = None,
+        max_log_response_bytes: int | None = None,
+        max_log_line_bytes: int | None = None,
+        max_tail_lines: int | None = None,
+    ):
         default_jobs = Path(__file__).parent.parent.parent / "jobs"
         self.jobs_dir = Path(
             jobs_dir
             or os.environ.get("DRFOLD2_JOBS_DIR")
             or default_jobs
         ).resolve()
-        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self.jobs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        configured_output = (
+            output_root
+            or os.environ.get("DRFOLD2_OUTPUT_ROOT")
+            or self.jobs_dir.parent / "outputs"
+        )
+        self.output_root = Path(configured_output).resolve()
+        self.output_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        self.max_concurrent_jobs = _positive_int(
+            max_concurrent_jobs
+            if max_concurrent_jobs is not None
+            else os.environ.get(
+                "DRFOLD2_MAX_CONCURRENT_JOBS", DEFAULT_MAX_CONCURRENT_JOBS
+            ),
+            "max_concurrent_jobs",
+        )
+        timeout_value = (
+            job_timeout_seconds
+            if job_timeout_seconds is not None
+            else os.environ.get(
+                "DRFOLD2_JOB_TIMEOUT_SECONDS", DEFAULT_JOB_TIMEOUT_SECONDS
+            )
+        )
+        self.job_timeout_seconds = _positive_number(
+            timeout_value, "job_timeout_seconds"
+        )
+        self.max_log_bytes = _positive_int(
+            max_log_bytes
+            if max_log_bytes is not None
+            else os.environ.get("DRFOLD2_MAX_LOG_BYTES", DEFAULT_MAX_LOG_BYTES),
+            "max_log_bytes",
+        )
+        self.max_log_response_bytes = _positive_int(
+            max_log_response_bytes
+            if max_log_response_bytes is not None
+            else os.environ.get(
+                "DRFOLD2_MAX_LOG_RESPONSE_BYTES",
+                DEFAULT_MAX_LOG_RESPONSE_BYTES,
+            ),
+            "max_log_response_bytes",
+        )
+        self.max_log_line_bytes = _positive_int(
+            max_log_line_bytes
+            if max_log_line_bytes is not None
+            else os.environ.get(
+                "DRFOLD2_MAX_LOG_LINE_BYTES", DEFAULT_MAX_LOG_LINE_BYTES
+            ),
+            "max_log_line_bytes",
+        )
+        self.max_tail_lines = _positive_int(
+            max_tail_lines
+            if max_tail_lines is not None
+            else os.environ.get(
+                "DRFOLD2_MAX_TAIL_LINES", DEFAULT_MAX_TAIL_LINES
+            ),
+            "max_tail_lines",
+        )
+
         self._running_jobs: Dict[str, subprocess.Popen] = {}
         self._cancelled: set[str] = set()
         self._lock = threading.Lock()
+        self._job_slots = threading.BoundedSemaphore(self.max_concurrent_jobs)
 
     def _validate_job_id(self, job_id: str) -> None:
         if not isinstance(job_id, str) or not JOB_ID_PATTERN.fullmatch(job_id):
             raise ValueError("Invalid job_id")
-        candidate = (self.jobs_dir / job_id).resolve()
-        if candidate.parent != self.jobs_dir:
+
+    def _create_job_dir(self) -> tuple[str, Path]:
+        for _ in range(10):
+            job_id = uuid.uuid4().hex[:8]
+            job_dir = self.jobs_dir / job_id
+            try:
+                os.mkdir(job_dir, mode=0o700)
+            except FileExistsError:
+                continue
+            return job_id, job_dir
+        raise RuntimeError("Could not allocate a unique job directory")
+
+    def _existing_job_dir(self, job_id: str) -> Path | None:
+        self._validate_job_id(job_id)
+        candidate = self.jobs_dir / job_id
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("job directory must not be a symlink")
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("job path is not a directory")
+        resolved = candidate.resolve(strict=True)
+        if resolved.parent != self.jobs_dir:
             raise ValueError("job_id escapes the jobs root")
+        return candidate
 
     def _job_dir(self, job_id: str) -> Path:
-        self._validate_job_id(job_id)
-        return self.jobs_dir / job_id
+        job_dir = self._existing_job_dir(job_id)
+        if job_dir is None:
+            raise ValueError(f"Job {job_id} not found")
+        return job_dir
+
+    def _resolve_output_dir(
+        self,
+        output_dir: str | Path | None,
+        job_id: str,
+        *,
+        create: bool,
+    ) -> Path:
+        raw = (
+            self.output_root / job_id
+            if output_dir is None
+            else Path(output_dir)
+        )
+        if not raw.is_absolute():
+            raw = self.output_root / raw
+        candidate = raw.resolve(strict=False)
+        if not candidate.is_relative_to(self.output_root):
+            raise ValueError("output_dir escapes the configured output root")
+        if create:
+            candidate.mkdir(parents=True, exist_ok=True, mode=0o700)
+            resolved = candidate.resolve(strict=True)
+            if not resolved.is_relative_to(self.output_root):
+                raise ValueError(
+                    "output_dir escapes the configured output root"
+                )
+            return resolved
+        return candidate
 
     def _build_command(self, script_path: Path, args: Dict[str, Any]) -> List[str]:
         command = [sys.executable, str(script_path)]
@@ -75,6 +233,63 @@ class JobManager:
                 command.extend([flag, str(value)])
         return command
 
+    @staticmethod
+    def _open_regular_file(path: Path, flags: int) -> int:
+        descriptor = os.open(path, flags | os.O_CLOEXEC | os.O_NOFOLLOW)
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(descriptor)
+            raise ValueError("file must be a regular file")
+        return descriptor
+
+    def _read_regular_text(self, path: Path, max_bytes: int) -> str:
+        descriptor = self._open_regular_file(path, os.O_RDONLY)
+        try:
+            info = os.fstat(descriptor)
+            if info.st_size > max_bytes:
+                raise ValueError(f"{path.name} exceeds size limit")
+            with os.fdopen(
+                descriptor, "r", encoding="utf-8", errors="replace"
+            ) as handle:
+                descriptor = -1
+                return handle.read()
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen) -> None:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                process.kill()
+            process.wait(timeout=5)
+
+    def _pump_output(self, stream, log_descriptor: int) -> None:
+        written = 0
+        truncated = False
+        with os.fdopen(log_descriptor, "wb", buffering=0) as log:
+            while True:
+                chunk = stream.read(64 * 1024)
+                if not chunk:
+                    break
+                remaining = self.max_log_bytes - written
+                if remaining > 0:
+                    accepted = chunk[:remaining]
+                    log.write(accepted)
+                    written += len(accepted)
+                if len(chunk) > max(remaining, 0):
+                    truncated = True
+            if truncated:
+                log.write(b"\n[log truncated at configured limit]\n")
+
     def submit_job(
         self,
         script_path: str,
@@ -87,15 +302,17 @@ class JobManager:
         if not script_path.is_file():
             raise FileNotFoundError(f"Job script not found: {script_path}")
 
-        job_id = uuid.uuid4().hex[:8]
-        job_dir = self.jobs_dir / job_id
-        job_dir.mkdir(parents=True, exist_ok=True)
-        output_path = (
-            Path(output_dir).resolve()
-            if output_dir is not None
-            else job_dir / "output"
-        )
-        output_path.mkdir(parents=True, exist_ok=True)
+        job_id, job_dir = self._create_job_dir()
+        try:
+            output_path = self._resolve_output_dir(
+                output_dir, job_id, create=True
+            )
+        except Exception:
+            try:
+                job_dir.rmdir()
+            except OSError:
+                pass
+            raise
         command_args = dict(args)
         command_args["output"] = str(output_path)
 
@@ -129,36 +346,62 @@ class JobManager:
         job_dir: Path,
     ) -> None:
         def run_job() -> None:
-            with self._lock:
-                if job_id in self._cancelled:
-                    metadata = self._load_metadata(job_id)
-                    if metadata:
-                        metadata["status"] = JobStatus.CANCELLED.value
-                        metadata["completed_at"] = datetime.now().isoformat()
-                        self._save_metadata(job_id, metadata)
-                    return
-                metadata = self._load_metadata(job_id)
-                if not metadata:
-                    return
-                metadata["status"] = JobStatus.RUNNING.value
-                metadata["started_at"] = datetime.now().isoformat()
-                self._save_metadata(job_id, metadata)
-
             process = None
+            log_descriptor = -1
+            pump = None
+            timed_out = False
             try:
-                command = self._build_command(script_path, args)
-                log_file = job_dir / "job.log"
-                with log_file.open("w", encoding="utf-8") as log:
-                    process = subprocess.Popen(
-                        command,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        cwd=str(script_path.parent.parent),
-                        start_new_session=True,
-                    )
+                with self._job_slots:
                     with self._lock:
+                        if job_id in self._cancelled:
+                            metadata = self._load_metadata(job_id)
+                            if metadata:
+                                metadata["status"] = JobStatus.CANCELLED.value
+                                metadata["completed_at"] = (
+                                    datetime.now().isoformat()
+                                )
+                                self._save_metadata(job_id, metadata)
+                            return
+                        metadata = self._load_metadata(job_id)
+                        if not metadata:
+                            return
+                        metadata["status"] = JobStatus.RUNNING.value
+                        metadata["started_at"] = datetime.now().isoformat()
+                        self._save_metadata(job_id, metadata)
+
+                        command = self._build_command(script_path, args)
+                        log_descriptor = self._open_regular_file(
+                            job_dir / "job.log",
+                            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                        )
+                        process = subprocess.Popen(
+                            command,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            cwd=str(script_path.parent.parent),
+                            start_new_session=True,
+                        )
                         self._running_jobs[job_id] = process
-                    process.wait()
+
+                    pump = threading.Thread(
+                        target=self._pump_output,
+                        args=(process.stdout, log_descriptor),
+                        daemon=True,
+                    )
+                    pump.start()
+                    log_descriptor = -1
+                    try:
+                        process.wait(timeout=self.job_timeout_seconds)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        self._terminate_process(process)
+                    if pump is not None:
+                        pump.join(timeout=5)
+                    if process.stdout is not None:
+                        process.stdout.close()
+                    with self._lock:
+                        self._running_jobs.pop(job_id, None)
 
                 with self._lock:
                     cancelled = job_id in self._cancelled
@@ -168,12 +411,19 @@ class JobManager:
                 if cancelled or metadata.get("status") == JobStatus.CANCELLED.value:
                     metadata["status"] = JobStatus.CANCELLED.value
                     metadata["error"] = None
+                elif timed_out:
+                    metadata["status"] = JobStatus.FAILED.value
+                    metadata["error"] = "Job timed out"
                 elif process.returncode == 0:
                     metadata["status"] = JobStatus.COMPLETED.value
-                    metadata["result"] = self._load_job_summary(metadata)
+                    metadata["result"] = self._load_job_summary(
+                        job_id, metadata
+                    )
                 else:
                     metadata["status"] = JobStatus.FAILED.value
-                    metadata["error"] = f"Process exited with code {process.returncode}"
+                    metadata["error"] = (
+                        f"Process exited with code {process.returncode}"
+                    )
                 self._save_metadata(job_id, metadata)
             except Exception as exc:
                 metadata = self._load_metadata(job_id) or {}
@@ -183,6 +433,8 @@ class JobManager:
                     self._save_metadata(job_id, metadata)
                 logger.error(f"Job {job_id} failed: {exc}")
             finally:
+                if log_descriptor >= 0:
+                    os.close(log_descriptor)
                 with self._lock:
                     self._running_jobs.pop(job_id, None)
                     self._cancelled.discard(job_id)
@@ -197,22 +449,36 @@ class JobManager:
         thread = threading.Thread(target=run_job, daemon=True)
         thread.start()
 
-    def _load_job_summary(self, metadata: Dict[str, Any]) -> Dict[str, Any]:
-        output_dir = Path(metadata.get("output_dir", ""))
+    def _load_job_summary(
+        self,
+        job_id: str,
+        metadata: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        try:
+            output_dir = self._resolve_output_dir(
+                metadata.get("output_dir"),
+                job_id,
+                create=False,
+            )
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
         for name in ("summary.json", "output.json"):
             path = output_dir / name
-            if path.is_file():
-                try:
-                    value = json.loads(path.read_text())
-                    return value if isinstance(value, dict) else {"value": value}
-                except (OSError, json.JSONDecodeError):
-                    return {"error": f"Could not parse {path}"}
+            try:
+                value = json.loads(
+                    self._read_regular_text(path, METADATA_MAX_BYTES)
+                )
+                return value if isinstance(value, dict) else {"value": value}
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, json.JSONDecodeError):
+                return {"error": f"Could not parse {path}"}
         return {}
 
     def get_job_status(self, job_id: str) -> Dict[str, Any]:
         try:
             metadata = self._load_metadata(job_id)
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             return {"status": "error", "error": str(exc)}
         if not metadata:
             return {"status": "error", "error": f"Job {job_id} not found"}
@@ -233,7 +499,7 @@ class JobManager:
     def get_job_result(self, job_id: str) -> Dict[str, Any]:
         try:
             metadata = self._load_metadata(job_id)
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             return {"status": "error", "error": str(exc)}
         if not metadata:
             return {"status": "error", "error": f"Job {job_id} not found"}
@@ -243,13 +509,35 @@ class JobManager:
                 "error": f"Job not completed. Current status: {metadata['status']}",
             }
 
-        job_dir = self.jobs_dir / job_id
-        output_dir = Path(metadata.get("output_dir", job_dir / "output"))
+        try:
+            job_dir = self._job_dir(job_id)
+            output_dir = self._resolve_output_dir(
+                metadata.get("output_dir"),
+                job_id,
+                create=False,
+            )
+        except (OSError, ValueError) as exc:
+            return {"status": "error", "error": str(exc)}
+
         output_files = {}
         if output_dir.exists():
-            for file_path in sorted(output_dir.rglob("*")):
-                if file_path.is_file():
-                    output_files[str(file_path.relative_to(output_dir))] = str(file_path)
+            for base, dirs, files in os.walk(output_dir, followlinks=False):
+                base_path = Path(base)
+                dirs[:] = [
+                    name
+                    for name in dirs
+                    if not (base_path / name).is_symlink()
+                ]
+                for name in files:
+                    file_path = base_path / name
+                    try:
+                        info = file_path.lstat()
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        output_files[
+                            str(file_path.relative_to(output_dir))
+                        ] = str(file_path)
 
         return {
             "status": "success",
@@ -259,29 +547,75 @@ class JobManager:
             "output_directory": str(output_dir),
         }
 
+    def _tail_lines(self, path: Path, tail: int) -> tuple[List[str], int]:
+        descriptor = self._open_regular_file(path, os.O_RDONLY)
+        limit = self.max_tail_lines if tail == 0 else min(
+            tail, self.max_tail_lines
+        )
+        lines: deque[bytes] = deque()
+        stored_bytes = 0
+        total_lines = 0
+        with os.fdopen(descriptor, "rb") as handle:
+            while True:
+                raw_line = handle.readline(self.max_log_line_bytes + 1)
+                if not raw_line:
+                    break
+                total_lines += 1
+                if len(raw_line) > self.max_log_line_bytes:
+                    while True:
+                        remainder = handle.readline(
+                            self.max_log_line_bytes + 1
+                        )
+                        if not remainder or remainder.endswith(b"\n"):
+                            break
+                    raw_line = (
+                        raw_line[: self.max_log_line_bytes] + b"...\n"
+                    )
+                lines.append(raw_line)
+                stored_bytes += len(raw_line)
+                while (
+                    len(lines) > limit
+                    or stored_bytes > self.max_log_response_bytes
+                ):
+                    stored_bytes -= len(lines.popleft())
+
+        decoded = [
+            line.decode("utf-8", errors="replace")
+            for line in lines
+        ]
+        return decoded, total_lines
+
     def get_job_log(self, job_id: str, tail: int = 50) -> Dict[str, Any]:
+        if (
+            isinstance(tail, bool)
+            or not isinstance(tail, int)
+            or tail < 0
+            or tail > self.max_tail_lines
+        ):
+            return {
+                "status": "error",
+                "error": (
+                    f"tail must be an integer between 0 and {self.max_tail_lines}"
+                ),
+            }
         try:
             job_dir = self._job_dir(job_id)
-        except ValueError as exc:
+            lines, total_lines = self._tail_lines(
+                job_dir / "job.log", tail
+            )
+        except (OSError, ValueError) as exc:
             return {"status": "error", "error": str(exc)}
-        log_file = job_dir / "job.log"
-        if not log_file.exists():
-            return {"status": "error", "error": f"Log not found for job {job_id}"}
-
-        with log_file.open("r", encoding="utf-8", errors="replace") as handle:
-            all_lines = handle.readlines()
-        lines = all_lines[-tail:] if tail > 0 else all_lines
         return {
             "status": "success",
             "job_id": job_id,
             "log_lines": lines,
-            "total_lines": len(all_lines),
+            "total_lines": total_lines,
         }
 
     def cancel_job(self, job_id: str) -> Dict[str, Any]:
         try:
             metadata = self._load_metadata(job_id)
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             return {"status": "error", "error": str(exc)}
         if not metadata:
             return {"status": "error", "error": f"Job {job_id} not found"}
@@ -300,24 +634,13 @@ class JobManager:
             self._save_metadata(job_id, metadata)
 
         if process is not None:
-            try:
-                os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    process.kill()
-                process.wait(timeout=5)
+            self._terminate_process(process)
         return {"status": "success", "message": f"Job {job_id} cancelled"}
 
     def list_jobs(self, status: Optional[str] = None) -> Dict[str, Any]:
         jobs = []
         for job_dir in self.jobs_dir.iterdir():
-            if not job_dir.is_dir() or not JOB_ID_PATTERN.fullmatch(job_dir.name):
+            if not JOB_ID_PATTERN.fullmatch(job_dir.name):
                 continue
             try:
                 metadata = self._load_metadata(job_dir.name)
@@ -338,19 +661,35 @@ class JobManager:
 
     def _save_metadata(self, job_id: str, metadata: Dict[str, Any]) -> None:
         job_dir = self._job_dir(job_id)
-        job_dir.mkdir(parents=True, exist_ok=True)
-        meta_file = job_dir / "metadata.json"
-        temporary = job_dir / "metadata.json.tmp"
-        temporary.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-        temporary.replace(meta_file)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=".metadata-",
+            suffix=".tmp",
+            dir=job_dir,
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(metadata, indent=2))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, job_dir / "metadata.json")
+        finally:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
 
     def _load_metadata(self, job_id: str) -> Optional[Dict[str, Any]]:
-        self._validate_job_id(job_id)
-        meta_file = self.jobs_dir / job_id / "metadata.json"
-        if not meta_file.exists():
+        job_dir = self._existing_job_dir(job_id)
+        if job_dir is None:
+            return None
+        meta_file = job_dir / "metadata.json"
+        try:
+            text = self._read_regular_text(meta_file, METADATA_MAX_BYTES)
+        except FileNotFoundError:
             return None
         try:
-            value = json.loads(meta_file.read_text())
+            value = json.loads(text)
         except json.JSONDecodeError:
             return None
         return value if isinstance(value, dict) else None

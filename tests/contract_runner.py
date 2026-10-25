@@ -15,6 +15,7 @@ DEFAULT_MODULES = (
     "tests.test_ensemble_contract",
     "tests.test_example_security",
     "tests.test_job_contract",
+    "tests.test_job_security_contract",
     "tests.test_model_inference_safety",
     "tests.test_path_hygiene_contract",
     "tests.test_refinement_contract",
