@@ -11,6 +11,7 @@ from typing import Iterable
 
 DEFAULT_MODULES = (
     "tests.test_basic_prediction_contract",
+    "tests.test_documentation_contract",
     "tests.test_ensemble_contract",
     "tests.test_example_security",
     "tests.test_job_contract",
