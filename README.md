@@ -731,6 +731,25 @@ For large sequences or multiple models:
 No variables are required for local use. Async job locations and resource limits
 can be overridden with the variables listed under [Job Management](#job-management).
 
+### Containerized Audit Deployment
+
+The repository includes a minimal `Dockerfile` and `compose.yaml` for a
+network-disabled container deployment using the host runtime environment as a
+read-only mount:
+
+```bash
+export DRFOLD2_RUNTIME=/data1024/macromnex/runtime/drfold2_mcp/env
+export DRFOLD2_WORKTREE=/data1024/macromnex/tmp/drfold2_mcp/fix-worktree
+export DRFOLD2_CONTAINER_WORK=/data1024/macromnex/evidence/drfold2_mcp/container-work
+docker compose build
+docker compose run --rm drfold2
+```
+
+The Compose service requests exactly GPU device `0`, disables networking, and
+mounts source and runtime read-only. It is intended for local audit validation
+rather than as a standalone image because the Python environment is supplied by
+the host mount.
+
 ## Current Status Summary
 
 ### ✅ Working Components
