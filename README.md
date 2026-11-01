@@ -452,22 +452,34 @@ gemini
 
 ## Use Case Scripts
 
-The following scripts have been created and tested. **Note**: Full execution requires model weights (see Troubleshooting section).
+The four scripts are executable after `quick_setup.sh` has installed the pinned
+DRfold2 source, model weights, Arena executable, and Python dependencies. The
+refinement script requires a complete, chemically valid RNA PDB with compatible
+terminal groups. Create the output directory once before running them:
+
+```bash
+mkdir -p results
+```
 
 | Script | Status | Description | Example Command |
-|--------|---------|-------------|-----------------|
-| `examples/use_case_1_basic_prediction.py` | ⚠️ Needs Models | Basic RNA structure prediction using single model | `mamba run -p ./env python examples/use_case_1_basic_prediction.py --input examples/data/test_sequence.fasta --output results/basic` |
-| `examples/use_case_2_ensemble_prediction.py` | ⚠️ Needs Models | Multi-model ensemble prediction with clustering | `mamba run -p ./env python examples/use_case_2_ensemble_prediction.py --input examples/data/test_sequence.fasta --output results/ensemble --max-models 5` |
-| `examples/use_case_3_structure_refinement.py` | ⚠️ Format Issue | OpenMM molecular dynamics refinement | `mamba run -p ./env python examples/use_case_3_structure_refinement.py --input structure.pdb --output refined.pdb --steps 1000` |
-| `examples/use_case_4_model_inference.py` | ⚠️ Needs Models | Individual model testing and analysis | `mamba run -p ./env python examples/use_case_4_model_inference.py --input examples/data/test_sequence.fasta --model cfg_95 --analyze` |
+|--------|--------|-------------|-----------------|
+| `examples/use_case_1_basic_prediction.py` | Tested | Basic RNA structure prediction using one model | `./env/bin/python examples/use_case_1_basic_prediction.py --input examples/data/test_sequence.fasta --output results/basic` |
+| `examples/use_case_2_ensemble_prediction.py` | Tested | Four-config ensemble prediction with clustering | `./env/bin/python examples/use_case_2_ensemble_prediction.py --input examples/data/test_sequence.fasta --output results/ensemble --max-models 3` |
+| `examples/use_case_3_structure_refinement.py` | Tested with compatible PDB | OpenMM molecular dynamics refinement | `./env/bin/python examples/use_case_3_structure_refinement.py --input path/to/prepared_rna.pdb --output results/refined.pdb --steps 1000` |
+| `examples/use_case_4_model_inference.py` | Tested | Individual model inference and analysis | `./env/bin/python examples/use_case_4_model_inference.py --input examples/data/test_sequence.fasta --model cfg_95 --analyze` |
 
 ### Execution Status
-- **Environment Setup**: ✅ Complete - Python 3.11, all dependencies installed
-- **Arena Compilation**: ✅ Complete - C++ executable built successfully
-- **Model Download**: ❌ Failed - SSL certificate issues prevent model weight download
-- **Script Syntax**: ✅ Complete - All scripts are syntactically correct and handle errors properly
 
-See `reports/step4_execution.md` for detailed execution results and troubleshooting information.
+- **Environment Setup**: Complete; Python 3.11 and pinned dependencies install
+  from `requirements.txt`.
+- **Arena Compilation**: Complete; hosts without `clang++` can build with
+  `MAKEFLAGS=CC=g++ make -C repo/DRfold2/Arena Arena`.
+- **Model Download**: Complete; use the full model archive and its matching
+  checksum as shown below.
+- **Use Cases**: All four scripts were exercised with real model or structure
+  inputs. Use Case 2 was validated with `--max-models 3`.
+- **Contract Tests**: The complete contract suite exits nonzero on failure and
+  is the authoritative local regression check.
 
 ## Demo Data
 
@@ -610,23 +622,21 @@ Tested on the provided 30-nucleotide sequence:
 
 ## Troubleshooting
 
-### Model Files Missing (Primary Issue)
-If you encounter "Model directory not found" errors:
+### Model Files Missing
 
-**The Issue**: SSL certificate problems prevent downloading model weights:
-```bash
-cd repo/DRfold2
-bash install.sh  # Fails with SSL error
-```
+If Python reports `Model directory not found`, the archive was not installed,
+the archive/checksum pair did not match, or a transfer was interrupted.
 
-**Error Message**:
-```
-OpenSSL: error:0A000438:SSL routines::tlsv1 alert internal error
-Unable to establish SSL connection.
-```
+1. **Install a local archive with its matching checksum**:
 
-**Possible Solutions**:
-1. **Retry the official host without disabling TLS**:
+   ```bash
+   DRFOLD2_MODEL_ARCHIVE=/path/to/model_hub.tar.gz \
+   DRFOLD2_MODEL_MD5=<checksum-for-that-exact-archive> \
+   bash quick_setup.sh
+   ```
+
+2. **Retry the official host without disabling TLS**:
+
    ```bash
    cd repo/DRfold2
    curl --fail --location --proto '=https' \
@@ -639,11 +649,11 @@ Unable to establish SSL connection.
    If certificate validation fails, update the local CA bundle or network
    trust store and retry. Do not disable TLS verification.
 
-2. **Use the author-recommended Kaggle mirror**:
+3. **Use the author-recommended Kaggle mirror**:
 
    `https://www.kaggle.com/datasets/jaejohn/drfold2`
 
-   Verified archive: 1,256,386,639 bytes, MD5
+   Verified mirror archive: 1,256,386,639 bytes, MD5
    `6129d55397f1c5dd8604f90db59297d9`, SHA-256
    `8c1990526b0d5119429f1ed46db0dafacc614e6ea0a9158f27a30dd06263f0fd`.
    Download it through the Kaggle CLI or browser, then verify the hash:
@@ -652,14 +662,11 @@ Unable to establish SSL connection.
    echo "6129d55397f1c5dd8604f90db59297d9  drfold2.zip" | md5sum -c -
    ```
 
-3. **Contact Repository**: Open an issue with the DRfold2 maintainers
+4. **Contact the repository maintainers** if both the official host and mirror
+   are unavailable.
 
-**Required Files**: The download should contain model weights (~1.3GB) for:
-- `model_hub/cfg_95/` - Model configuration files
-- `model_hub/cfg_96/` - Model configuration files
-- `model_hub/cfg_97/` - Model configuration files
-- `model_hub/cfg_99/` - Model configuration files
-- `model_hub/RCLM/epoch_67000` - Main RCLM model weights
+**Required files** include `model_hub/cfg_95`, `cfg_96`, `cfg_97`, `cfg_99`,
+and `model_hub/RCLM/epoch_67000`.
 
 ### Arena Compilation Failed
 If structure relaxation fails:
@@ -703,17 +710,26 @@ For large sequences or multiple models:
 - Reduce ensemble size: `--max-models 2`
 - Process sequences individually
 
-## Known Issues
+## Known Issues and Constraints
 
 ### Installation Dependencies
-- **Arena compilation**: Requires C++ compiler and make
-- **OpenMM**: Optional dependency for refinement only
-- **Model weights**: Large download (~1.3GB) required on first use
+
+- **Arena compilation**: Requires `make` and a C++ compiler. The pinned Arena
+  Makefile defaults to `clang++`; use `MAKEFLAGS=CC=g++` when only `g++` is
+  available.
+- **OpenMM**: Required for structure refinement but not for prediction.
+- **Model weights**: The first setup needs the complete model archive
+  (approximately 1.3 GB expanded).
 
 ### Runtime Limitations
-- **Sequence length**: Optimal for sequences <200 nucleotides
-- **Memory usage**: GPU memory scales with sequence length
-- **Processing time**: Ensemble prediction can be time-consuming for long sequences
+
+- **OpenMM compatibility**: Refinement requires complete RNA residues and
+  compatible terminal groups; incomplete structures fail closed.
+- **Sequence length**: Very long sequences increase runtime and memory use.
+- **Processing time**: Ensemble prediction is substantially slower than a
+  single-model prediction, especially on CPU.
+- **Container deployment**: The included Compose service is an audit-oriented
+  deployment that mounts the host runtime and model checkout read-only.
 
 ## Notes
 
@@ -752,25 +768,33 @@ the host mount.
 
 ## Current Status Summary
 
-### ✅ Working Components
-- **Environment**: Python 3.11 environment with all core dependencies
-- **Arena Tool**: C++ executable compiled and ready for structure relaxation
-- **OpenMM**: Successfully installed for molecular dynamics refinement
-- **Use Case Scripts**: All 4 scripts are syntactically correct with proper error handling
-- **Example Data**: Test sequences and configuration files available
+### Working Components
 
-### ❌ Known Issues
-1. **Model Weights**: Cannot download due to SSL certificate errors (~1.3GB required)
-2. **OpenMM Compatibility**: RNA structures need proper terminal capping for refinement
-3. **Dependency Chain**: Use cases 1, 2, and 4 require model weights to execute
+- **Environment**: Python 3.11 environment with pinned dependencies and MCP
+  server imports.
+- **Models**: Official archive or author-recommended mirror, paired with the
+  appropriate checksum.
+- **Arena Tool**: Compiled executable for structure relaxation.
+- **OpenMM**: Installed for compatible-RNA refinement.
+- **MCP Tools**: Synchronous tools, bounded asynchronous jobs, job lifecycle
+  operations, and stdio transport.
+- **Use Case Scripts**: All four scripts exercised with real inputs.
+- **Contract Tests**: Full local regression suite covering MCP, job, security,
+  documentation, setup, and path contracts.
 
-### 🔧 Next Steps
-1. Resolve model weight download (contact maintainers or use alternative methods)
-2. Test use cases end-to-end once models are available
-3. Implement MCP server wrapper for the validated use cases
-4. Add structure preparation pipeline for OpenMM compatibility
+### Known Constraints
 
-For detailed execution logs and debugging information, see `reports/step4_execution.md`.
+1. **Model archive required**: First-time setup needs the model weights.
+2. **OpenMM input quality**: Refinement requires complete, compatible RNA PDBs.
+3. **Compiler compatibility**: The Arena Makefile may need `MAKEFLAGS=CC=g++`.
+4. **Container portability**: The included Compose file uses a host-mounted
+   runtime rather than bundling a standalone image.
+
+### Optional Next Steps
+
+1. Build a standalone container image that bundles dependencies and models.
+2. Expand scientific accuracy benchmarks beyond the included fixtures.
+3. Revisit the pinned source/model hashes when upstream releases change.
 
 ### Citation
 If you use DRfold2 in your research, please cite:
