@@ -35,6 +35,15 @@ class DocumentationContractTest(unittest.TestCase):
         scripts_docs = (ROOT / "scripts" / "README.md").read_text()
         self.assertNotIn("`io.py`", scripts_docs)
 
+    def test_execution_report_reflects_completed_validation(self):
+        report = (ROOT / "reports" / "step4_execution.md").read_text()
+        self.assertIn("Current Validation", report)
+        self.assertNotIn("**Successful**: 0", report)
+        self.assertNotIn(
+            "While none of the use cases executed successfully",
+            report,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

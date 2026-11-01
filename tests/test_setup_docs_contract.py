@@ -36,6 +36,19 @@ class SetupDocsContractTest(unittest.TestCase):
         self.assertNotIn("if [ -d repo/DRfold2 ]; then", script)
         self.assertIn('echo "Setup complete for DRFold2 MCP!"', script)
 
+    def test_quick_setup_selects_available_cxx_for_arena(self):
+        script = (ROOT / "quick_setup.sh").read_text()
+        self.assertIn("command -v clang++", script)
+        self.assertIn("CC=g++", script)
+
+    def test_quick_setup_revalidates_existing_model_tree(self):
+        script = (ROOT / "quick_setup.sh").read_text()
+        self.assertIn("scripts/lib/model_validation.py", script)
+        self.assertLess(
+            script.index("scripts/lib/model_validation.py"),
+            script.index("make -C \"$REPO_DIR/Arena\" Arena"),
+        )
+
     def test_troubleshooting_uses_tls_and_checksum_verification(self):
         docs = "\n".join(
             [

@@ -8,7 +8,7 @@ Provides both synchronous and asynchronous APIs for all operations.
 
 from fastmcp import FastMCP
 from pathlib import Path
-from typing import Optional, List
+from typing import Optional, List, Literal
 import sys
 import tempfile
 import json
@@ -45,6 +45,7 @@ except ImportError as e:
 mcp = FastMCP("DRfold2")
 
 MODEL_CONFIGS = {"cfg_95", "cfg_96", "cfg_97", "cfg_99"}
+DEVICES = {"cpu", "cuda"}
 
 
 def _error(message: str, **details) -> dict:
@@ -56,6 +57,13 @@ def _validate_model_config(model_config: str) -> None:
         raise ValueError(
             f"Unsupported model_config {model_config!r}; "
             f"expected one of {sorted(MODEL_CONFIGS)}"
+        )
+
+
+def _validate_device(device: str) -> None:
+    if device not in DEVICES:
+        raise ValueError(
+            f"Unsupported device {device!r}; expected one of {sorted(DEVICES)}"
         )
 
 
@@ -145,6 +153,7 @@ def predict_rna_structure(
     input_file: str,
     output_file: Optional[str] = None,
     model_config: str = "cfg_95",
+    device: Literal["cpu", "cuda"] = "cpu",
     use_mock: bool = False
 ) -> dict:
     """
@@ -157,6 +166,7 @@ def predict_rna_structure(
         input_file: Path to FASTA file containing RNA sequence
         output_file: Optional path to save predicted structure (PDB format)
         model_config: DRfold2 model configuration (cfg_95, cfg_96, cfg_97, cfg_99)
+        device: Compute device, "cpu" or "cuda"
         use_mock: Use mock prediction for testing (default: False)
 
     Returns:
@@ -170,11 +180,13 @@ def predict_rna_structure(
 
     try:
         _validate_model_config(model_config)
+        _validate_device(device)
         result = run_basic_prediction(
             input_file=input_file,
             output_file=output_file,
             config={
                 "model_config": model_config,
+                "device": device,
                 "use_mock": use_mock
             }
         )
@@ -186,7 +198,9 @@ def predict_rna_structure(
             "status": "success",
             "structure_file": result.get("output_file"),
             "sequence_length": result.get("result", {}).get("sequence_length"),
-            "prediction_method": "drfold2_basic",
+            "prediction_method": result.get("result", {}).get(
+                "prediction_method"
+            ),
             "model_config": model_config,
             "metadata": result.get("metadata", {})
         }
@@ -242,11 +256,13 @@ def refine_rna_structure(
         if failure or not result.get("output_file"):
             return _error(failure or "Refinement did not produce a structure file")
 
+        result_data = result.get("result", {})
         return {
             "status": "success",
             "refined_structure": result.get("output_file"),
-            "refinement_method": result.get("result", {}).get("method", "unknown"),
-            "steps_completed": result.get("result", {}).get("steps", steps),
+            "refinement_method": result_data.get("refinement_method"),
+            "steps_requested": steps,
+            "steps_completed": result_data.get("steps_completed"),
             "metadata": result.get("metadata", {})
         }
 
@@ -261,6 +277,7 @@ def run_model_inference(
     input_file: str,
     output_dir: Optional[str] = None,
     model_config: str = "cfg_95",
+    device: Literal["cpu", "cuda"] = "cpu",
     analyze_output: bool = True,
     use_mock: bool = False
 ) -> dict:
@@ -274,6 +291,7 @@ def run_model_inference(
         input_file: Path to FASTA file containing RNA sequence
         output_dir: Optional directory to save inference outputs
         model_config: Model to use (cfg_95, cfg_96, cfg_97, cfg_99)
+        device: Compute device, "cpu" or "cuda"
         analyze_output: Whether to analyze generated outputs (default: True)
         use_mock: Use mock inference for testing (default: False)
 
@@ -288,11 +306,13 @@ def run_model_inference(
 
     try:
         _validate_model_config(model_config)
+        _validate_device(device)
         result = _run_model_inference(
             input_file=input_file,
             output_dir=output_dir,
             config={
                 "model_config": model_config,
+                "device": device,
                 "analyze_output": analyze_output,
                 "use_mock": use_mock
             }
@@ -325,6 +345,7 @@ def submit_ensemble_prediction(
     output_dir: Optional[str] = None,
     max_models: int = 4,
     job_name: Optional[str] = None,
+    device: Literal["cpu", "cuda"] = "cpu",
     use_mock: bool = False
 ) -> dict:
     """
@@ -339,6 +360,7 @@ def submit_ensemble_prediction(
         output_dir: Directory to save ensemble outputs
         max_models: Maximum number of models to use (default: 4)
         job_name: Optional name for the job (for easier tracking)
+        device: Compute device, "cpu" or "cuda"
 
     Returns:
         Dictionary with job_id for tracking. Use:
@@ -355,12 +377,14 @@ def submit_ensemble_prediction(
             return _error(f"Input file not found: {resolved_input}")
         if max_models <= 0:
             return _error("max_models must be a positive integer")
+        _validate_device(device)
         script_path = str(SCRIPTS_DIR / "ensemble_prediction.py")
         return job_manager.submit_job(
             script_path=script_path,
             args={
                 "input": resolved_input,
                 "max_models": max_models,
+                "device": device,
                 "use_mock": use_mock,
             },
             output_dir=output_dir,
@@ -376,6 +400,7 @@ def submit_batch_rna_prediction(
     output_dir: Optional[str] = None,
     model_config: str = "cfg_95",
     job_name: Optional[str] = None,
+    device: Literal["cpu", "cuda"] = "cpu",
     use_mock: bool = False
 ) -> dict:
     """
@@ -389,6 +414,7 @@ def submit_batch_rna_prediction(
         output_dir: Directory to save all outputs
         model_config: Model configuration to use for all predictions
         job_name: Optional name for the batch job
+        device: Compute device, "cpu" or "cuda"
 
     Returns:
         Dictionary with job_id for tracking the batch job
@@ -400,6 +426,7 @@ def submit_batch_rna_prediction(
         if not input_files:
             return _error("No input files provided")
         _validate_model_config(model_config)
+        _validate_device(device)
         resolved_inputs = [str(Path(item).resolve()) for item in input_files]
         missing = [item for item in resolved_inputs if not Path(item).is_file()]
         if missing:
@@ -410,6 +437,7 @@ def submit_batch_rna_prediction(
             args={
                 "inputs": resolved_inputs,
                 "model": model_config,
+                "device": device,
                 "use_mock": use_mock,
             },
             output_dir=output_dir,
@@ -426,6 +454,7 @@ def submit_comprehensive_analysis(
     include_refinement: bool = True,
     include_ensemble: bool = True,
     job_name: Optional[str] = None,
+    device: Literal["cpu", "cuda"] = "cpu",
     use_mock: bool = False
 ) -> dict:
     """
@@ -445,6 +474,7 @@ def submit_comprehensive_analysis(
         include_refinement: Whether to include structure refinement
         include_ensemble: Whether to include ensemble prediction
         job_name: Optional name for the comprehensive job
+        device: Compute device for model-based stages
 
     Returns:
         Dictionary with job_id for tracking the comprehensive analysis
@@ -456,6 +486,7 @@ def submit_comprehensive_analysis(
         resolved_input = str(Path(input_file).resolve())
         if not Path(resolved_input).is_file():
             return _error(f"Input file not found: {resolved_input}")
+        _validate_device(device)
         script_path = str(SCRIPTS_DIR / "comprehensive_analysis.py")
         return job_manager.submit_job(
             script_path=script_path,
@@ -464,6 +495,7 @@ def submit_comprehensive_analysis(
                 "model": "cfg_95",
                 "include_refinement": include_refinement,
                 "include_ensemble": include_ensemble,
+                "device": device,
                 "use_mock": use_mock,
             },
             output_dir=output_dir,

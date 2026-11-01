@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections import deque
 from datetime import datetime
@@ -38,6 +39,14 @@ DEFAULT_MAX_LOG_RESPONSE_BYTES = 1024 * 1024
 DEFAULT_MAX_LOG_LINE_BYTES = 64 * 1024
 DEFAULT_MAX_TAIL_LINES = 10000
 METADATA_MAX_BYTES = 1024 * 1024
+
+
+def _process_start_time(pid: int) -> str | None:
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    except (FileNotFoundError, IndexError, OSError, ProcessLookupError):
+        return None
+    return fields[19] if len(fields) > 19 else None
 
 
 def _positive_int(value: Any, name: str) -> int:
@@ -149,6 +158,66 @@ class JobManager:
         self._cancelled: set[str] = set()
         self._lock = threading.Lock()
         self._job_slots = threading.BoundedSemaphore(self.max_concurrent_jobs)
+        self._manager_pid = os.getpid()
+        self._manager_start_time = _process_start_time(self._manager_pid)
+        self._reconcile_interrupted_jobs()
+
+    def _reconcile_interrupted_jobs(self) -> None:
+        for job_dir in self.jobs_dir.iterdir():
+            if not JOB_ID_PATTERN.fullmatch(job_dir.name):
+                continue
+            try:
+                metadata = self._load_metadata(job_dir.name)
+            except (OSError, ValueError):
+                continue
+            if not metadata or metadata.get("status") not in {
+                JobStatus.PENDING.value,
+                JobStatus.RUNNING.value,
+            }:
+                continue
+            same_manager = (
+                metadata.get("manager_pid") == self._manager_pid
+                and metadata.get("manager_start_time")
+                == self._manager_start_time
+            )
+            if same_manager:
+                continue
+
+            worker_pid = metadata.get("worker_pid")
+            worker_pgid = metadata.get("worker_pgid")
+            worker_start = metadata.get("worker_start_time")
+            if (
+                isinstance(worker_pid, int)
+                and isinstance(worker_pgid, int)
+                and worker_start
+                and _process_start_time(worker_pid) == worker_start
+            ):
+                self._terminate_detached_group(worker_pgid)
+
+            metadata["status"] = JobStatus.FAILED.value
+            metadata["error"] = (
+                "Job interrupted: manager restarted before completion"
+            )
+            metadata["completed_at"] = datetime.now().isoformat()
+            self._save_metadata(job_dir.name, metadata)
+
+    @staticmethod
+    def _terminate_detached_group(pgid: int) -> None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            return
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            return
 
     def _validate_job_id(self, job_id: str) -> None:
         if not isinstance(job_id, str) or not JOB_ID_PATTERN.fullmatch(job_id):
@@ -327,6 +396,11 @@ class JobManager:
             "started_at": None,
             "completed_at": None,
             "error": None,
+            "manager_pid": self._manager_pid,
+            "manager_start_time": self._manager_start_time,
+            "worker_pid": None,
+            "worker_pgid": None,
+            "worker_start_time": None,
         }
         self._save_metadata(job_id, metadata)
         self._start_job(job_id, script_path, command_args, job_dir)
@@ -383,6 +457,12 @@ class JobManager:
                             start_new_session=True,
                         )
                         self._running_jobs[job_id] = process
+                        metadata["worker_pid"] = process.pid
+                        metadata["worker_pgid"] = os.getpgid(process.pid)
+                        metadata["worker_start_time"] = _process_start_time(
+                            process.pid
+                        )
+                        self._save_metadata(job_id, metadata)
 
                     pump = threading.Thread(
                         target=self._pump_output,

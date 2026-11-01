@@ -39,7 +39,13 @@ class EnsembleContractTest(unittest.TestCase):
         path.chmod(0o755)
 
     def _build_fake_repo(self, repo: Path) -> None:
-        (repo / "model_hub" / "cfg_95").mkdir(parents=True)
+        model_dir = repo / "model_hub" / "cfg_95"
+        model_dir.mkdir(parents=True)
+        for index in range(20):
+            (model_dir / f"model_{index}").write_bytes(b"weight")
+        rclm = repo / "model_hub" / "RCLM"
+        rclm.mkdir()
+        (rclm / "epoch_67000").write_bytes(b"rclm")
         (repo / "cfg_for_selection.json").write_text("{}")
         (repo / "cfg_for_folding.json").write_text("{}")
         self._write_script(

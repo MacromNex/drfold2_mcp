@@ -158,6 +158,39 @@ class RefinementContractTest(unittest.TestCase):
             first_residue_atoms.intersection({"P", "OP1", "OP2", "OP3"})
         )
 
+    @staticmethod
+    def _atom_line(serial: int, residue: int, chain: str) -> str:
+        return (
+            f"ATOM  {serial:5d}  O5'   A {chain}{residue:4d}    "
+            f"{0.0:8.3f}{0.0:8.3f}{0.0:8.3f}  1.00  0.00           O\n"
+        )
+
+    def test_prepare_pdb_tracks_terminal_residues_per_chain(self):
+        source = self.temp_dir / "two-chains.pdb"
+        lines = [
+            self._atom_line(1, 1, "A"),
+            self._atom_line(2, 2, "A"),
+        ]
+        lines.extend(
+            self._atom_line(index + 3, residue, "B")
+            for index, residue in enumerate(range(1, 11))
+        )
+        source.write_text("".join(lines) + "END\n", encoding="utf-8")
+        prepared = self.temp_dir / "two-chains-prepared.pdb"
+
+        self.assertTrue(prepare_pdb_for_openmm(source, prepared))
+
+        names = {
+            (line[21], int(line[22:26])): line[17:20]
+            for line in prepared.read_text().splitlines()
+            if line.startswith("ATOM")
+        }
+        self.assertEqual(names[("A", 1)], " A5")
+        self.assertEqual(names[("A", 2)], " A3")
+        self.assertEqual(names[("B", 1)], " A5")
+        self.assertEqual(names[("B", 10)], " A3")
+        self.assertEqual(names[("B", 5)], "  A")
+
 
 if __name__ == "__main__":
     unittest.main()

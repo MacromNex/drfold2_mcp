@@ -128,6 +128,69 @@ class ServerContractTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload.get("status"), "error")
             self.assertFalse(output.exists())
 
+    async def test_sync_tools_report_actual_method_and_unknown_step_count(self):
+        async with self.server_session() as (session, temp_dir):
+            predicted = temp_dir / "mock.pdb"
+            _, prediction = await self.call(
+                session,
+                "predict_rna_structure",
+                {
+                    "input_file": str(FIXTURE),
+                    "output_file": str(predicted),
+                    "use_mock": True,
+                },
+            )
+            self.assertEqual(prediction.get("status"), "success")
+            self.assertEqual(prediction.get("prediction_method"), "mock")
+
+            _, refinement = await self.call(
+                session,
+                "refine_rna_structure",
+                {
+                    "input_file": str(predicted),
+                    "output_file": str(temp_dir / "refined.pdb"),
+                    "steps": 7,
+                    "use_mock": True,
+                },
+            )
+            self.assertEqual(refinement.get("status"), "success")
+            self.assertEqual(refinement.get("refinement_method"), "mock")
+            self.assertEqual(refinement.get("steps_requested"), 7)
+            self.assertIsNone(refinement.get("steps_completed"))
+
+    async def test_model_tools_expose_and_propagate_device(self):
+        async with self.server_session() as (session, temp_dir):
+            listed = await session.list_tools()
+            tools = {tool.name: tool for tool in listed.tools}
+            for name in (
+                "predict_rna_structure",
+                "run_model_inference",
+                "submit_ensemble_prediction",
+                "submit_batch_rna_prediction",
+                "submit_comprehensive_analysis",
+            ):
+                schema = getattr(tools[name], "inputSchema", None)
+                if schema is None:
+                    schema = getattr(tools[name], "input_schema")
+                self.assertIn("device", schema["properties"], name)
+
+            output = temp_dir / "gpu-selection-mock.pdb"
+            _, payload = await self.call(
+                session,
+                "predict_rna_structure",
+                {
+                    "input_file": str(FIXTURE),
+                    "output_file": str(output),
+                    "device": "cuda",
+                    "use_mock": True,
+                },
+            )
+            self.assertEqual(payload.get("status"), "success")
+            self.assertEqual(
+                payload["metadata"]["config"]["device"],
+                "cuda",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

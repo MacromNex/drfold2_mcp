@@ -179,37 +179,46 @@ def prepare_pdb_for_openmm(input_file: Path, output_file: Path) -> bool:
         with open(input_file, 'r') as f:
             lines = f.readlines()
 
-        # Find residue numbers and atom names using fixed PDB columns.
-        residue_atoms: Dict[int, set[str]] = {}
+        # Find chain-specific residues and atom names using fixed PDB columns.
+        residue_atoms: Dict[tuple[str, int, str], set[str]] = {}
         for line in lines:
             if line.startswith("ATOM"):
                 try:
                     res_num = int(line[22:26])
                 except (ValueError, IndexError):
                     continue
-                residue_atoms.setdefault(res_num, set()).add(
+                chain = line[21] if len(line) > 21 else "A"
+                insertion_code = line[26] if len(line) > 26 else " "
+                key = (chain, res_num, insertion_code)
+                residue_atoms.setdefault(key, set()).add(
                     line[12:16].strip()
                 )
 
         if not residue_atoms:
             return False
 
-        residue_nums = sorted(residue_atoms)
-        # A usable 5' residue must contain O5'. Crystal structures sometimes
-        # leave a dangling O3' as a separate leading residue.
-        complete_residues = [
-            res_num
-            for res_num in residue_nums
-            if "O5'" in residue_atoms[res_num]
-        ]
-        if not complete_residues:
-            return False
+        chains: Dict[str, list[tuple[str, int, str]]] = {}
+        for key in residue_atoms:
+            chains.setdefault(key[0], []).append(key)
 
-        first_res = complete_residues[0]
-        last_res = residue_nums[-1]
-        skipped_leading = {
-            res_num for res_num in residue_nums if res_num < first_res
-        }
+        first_residues: set[tuple[str, int, str]] = set()
+        last_residues: set[tuple[str, int, str]] = set()
+        skipped_leading: set[tuple[str, int, str]] = set()
+        for chain, keys in chains.items():
+            ordered = sorted(keys, key=lambda item: (item[1], item[2]))
+            complete = [
+                key for key in ordered if "O5'" in residue_atoms[key]
+            ]
+            if not complete:
+                continue
+            first_key = complete[0]
+            first_residues.add(first_key)
+            last_residues.add(ordered[-1])
+            skipped_leading.update(
+                key for key in ordered if key[1:] < first_key[1:]
+            )
+        if not first_residues:
+            return False
 
         # Process lines
         output_lines = []
@@ -220,19 +229,22 @@ def prepare_pdb_for_openmm(input_file: Path, output_file: Path) -> bool:
                     res_num = int(line[22:26])
                 except (ValueError, IndexError):
                     continue
-                if res_num in skipped_leading:
+                chain = line[21] if len(line) > 21 else "A"
+                insertion_code = line[26] if len(line) > 26 else " "
+                key = (chain, res_num, insertion_code)
+                if key in skipped_leading:
                     continue
 
                 chars = list(line)
-                if len(chars) >= 20 and res_num == first_res:
+                if len(chars) >= 20 and key in first_residues:
                     chars[18:20] = [chars[19], "5"]
-                elif len(chars) >= 20 and res_num == last_res:
+                elif len(chars) >= 20 and key in last_residues:
                     chars[18:20] = [chars[19], "3"]
                 modified_line = "".join(chars)
 
                 # The complete 5' phosphate and hydrogens are incompatible with
                 # OpenMM's standard RNA terminal templates.
-                is_first_phosphate = res_num == first_res and (
+                is_first_phosphate = key in first_residues and (
                     atom_name == "P" or atom_name.startswith("OP")
                 )
                 if is_first_phosphate or "H" in atom_name:
@@ -500,7 +512,8 @@ def run_structure_refinement(
         "config": config,
         "openmm_available": OPENMM_AVAILABLE,
         "openmm_type": OPENMM_TYPE,
-        "refinement_method": None
+        "refinement_method": None,
+        "steps_completed": None
     }
 
     success = False

@@ -37,8 +37,9 @@ This creates the environment from the pinned requirements, checks out DRfold2
 commit `3667d6ac44c5b14cff94c36e0371224acb2cdae5`, installs and verifies the
 model archive, pins Arena, and builds the executable. The script exits nonzero
 instead of reporting success if any required source, model, or build step fails.
-Because the official server and Kaggle mirror serve different archives, the
-model checksum must be paired with the exact source:
+It also revalidates an existing model tree and selects `g++` automatically when
+`clang++` is unavailable. Because the official server and Kaggle mirror serve
+different archives, the model checksum must be paired with the exact source:
 
 ```bash
 DRFOLD2_MODEL_ARCHIVE=/path/to/drfold2-models.zip \
@@ -300,6 +301,9 @@ These tools return results immediately:
 | `run_model_inference` | Individual model inference analysis | ~40 sec |
 | `validate_rna_fasta` | Validate RNA sequence files | < 1 sec |
 | `get_example_data` | Get available test datasets | < 1 sec |
+
+Model-generating tools accept an optional `device` argument with `cpu` or
+`cuda`. The default is `cpu`; select `cuda` only on a CUDA-capable host.
 
 ### Long-Running Tasks (Submit API)
 These tools return a job_id for tracking:

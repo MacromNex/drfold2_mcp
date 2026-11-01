@@ -7,6 +7,12 @@ simplified access to models and functionality.
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
+from .model_validation import (
+    arena_is_executable,
+    missing_model_artifacts,
+    model_config_complete,
+)
+
 
 # Default configuration
 DEFAULT_MODELS = ["cfg_95", "cfg_96", "cfg_97", "cfg_99"]
@@ -76,14 +82,16 @@ def check_drfold2_availability(base_path: Optional[Path] = None) -> Dict[str, An
             # Check individual models
             for model_name in DEFAULT_MODELS:
                 model_path = model_hub_path / model_name
-                if model_path.exists():
+                if model_path.is_dir() and model_config_complete(
+                    repo_path, model_name
+                ):
                     status["available_models"].append(model_name)
                 else:
                     status["missing_models"].append(model_name)
 
         # Check arena executable
         arena_path = repo_path / "Arena" / "Arena"
-        if arena_path.exists():
+        if arena_is_executable(repo_path):
             status["arena_available"] = True
             status["arena_path"] = str(arena_path)
 
@@ -157,7 +165,7 @@ def get_model_info(model_name: str, base_path: Optional[Path] = None) -> Dict[st
         info["issues"].append(f"Model directory not found: {model_path}")
 
     # Look for config files
-    if model_path.exists():
+    if model_path.is_dir():
         for ext in ['.json', '.yaml', '.yml', '.cfg']:
             config_files = list(model_path.glob(f"*{ext}"))
             info["config_files"].extend([str(f) for f in config_files])
@@ -169,8 +177,12 @@ def get_model_info(model_name: str, base_path: Optional[Path] = None) -> Dict[st
                 config_files = list(script_dir.glob(f"*{ext}"))
                 info["config_files"].extend([str(f) for f in config_files])
 
-    # Model is available if both script and directory exist
-    info["available"] = info["script_available"] and info["model_directory_exists"]
+    missing = missing_model_artifacts(repo_path, (model_name,))
+    if missing:
+        info["issues"].append(
+            f"Model directory is incomplete ({len(missing)} required files missing)"
+        )
+    info["available"] = info["script_available"] and not missing
 
     return info
 
@@ -272,7 +284,11 @@ def get_model_directory_path(model_name: str, base_path: Optional[Path] = None) 
     repo_path = get_repo_path(base_path)
     model_path = repo_path / "model_hub" / model_name
 
-    return model_path if model_path.exists() else None
+    return (
+        model_path
+        if model_path.is_dir() and model_config_complete(repo_path, model_name)
+        else None
+    )
 
 
 def get_arena_path(base_path: Optional[Path] = None) -> Optional[Path]:
@@ -288,7 +304,7 @@ def get_arena_path(base_path: Optional[Path] = None) -> Optional[Path]:
     repo_path = get_repo_path(base_path)
     arena_path = repo_path / "Arena" / "Arena"
 
-    return arena_path if arena_path.exists() else None
+    return arena_path if arena_is_executable(repo_path) else None
 
 
 def create_model_summary() -> Dict[str, Any]:

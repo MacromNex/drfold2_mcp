@@ -69,6 +69,14 @@ except ImportError:
         run_relaxation_pipeline,
     )
 
+try:
+    from lib.model_validation import arena_is_executable, model_config_complete
+except ImportError:
+    from .lib.model_validation import (
+        arena_is_executable,
+        model_config_complete,
+    )
+
 # ==============================================================================
 # Inlined Utility Functions (simplified from repo)
 # ==============================================================================
@@ -194,7 +202,9 @@ def check_drfold2_availability(
         "arena_available": False,
         "repo_path": str(repository),
         "model_path": None,
-        "arena_path": None
+        "arena_path": None,
+        "available_models": [],
+        "missing_models": [],
     }
 
     # Check repository
@@ -203,13 +213,21 @@ def check_drfold2_availability(
 
         # Check model directory
         model_path = repository / "model_hub" / selected_model
-        if model_path.exists():
+        if model_path.is_dir() and model_config_complete(
+            repository, selected_model
+        ):
             status["model_available"] = True
             status["model_path"] = str(model_path)
 
+        for config in sorted(MODEL_CONFIGS):
+            if model_config_complete(repository, config):
+                status["available_models"].append(config)
+            else:
+                status["missing_models"].append(config)
+
         # Check Arena executable
         arena_path = repository / "Arena" / "Arena"
-        if arena_path.exists():
+        if arena_is_executable(repository):
             status["arena_available"] = True
             status["arena_path"] = str(arena_path)
 

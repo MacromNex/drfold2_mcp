@@ -55,88 +55,24 @@ MCP_ROOT = SCRIPT_DIR.parent
 REPO_PATH = MCP_ROOT / "repo" / "DRfold2"
 
 # ==============================================================================
-# Shared Functions (import from basic_prediction if available)
+# Shared Functions
 # ==============================================================================
-try:
+if __package__:
     from .basic_prediction import (
-        load_fasta, validate_rna_sequence, setup_directories,
-        check_drfold2_availability, generate_mock_pdb
+        load_fasta,
+        validate_rna_sequence,
+        setup_directories,
+        check_drfold2_availability,
+        generate_mock_pdb,
     )
-except ImportError:
-    # Inline simplified versions if basic_prediction not available
-    def load_fasta(file_path: Path) -> Dict[str, str]:
-        sequences = {}
-        with open(file_path, 'r') as f:
-            header = None
-            sequence = []
-            for line in f:
-                line = line.strip()
-                if line.startswith('>'):
-                    if header:
-                        sequences[header] = ''.join(sequence)
-                    header = line[1:]
-                    sequence = []
-                else:
-                    sequence.append(line)
-            if header:
-                sequences[header] = ''.join(sequence)
-        return sequences
-
-    def validate_rna_sequence(sequence: str) -> bool:
-        valid_nucleotides = set('AUGCU')
-        return all(c.upper() in valid_nucleotides for c in sequence)
-
-    def setup_directories(output_dir: Path) -> Dict[str, Path]:
-        dirs = {
-            'output': output_dir,
-            'rets': output_dir / 'rets_dir',
-            'folds': output_dir / 'folds',
-            'relax': output_dir / 'relax'
-        }
-        for dir_path in dirs.values():
-            dir_path.mkdir(parents=True, exist_ok=True)
-        return dirs
-
-    def check_drfold2_availability() -> Dict[str, Any]:
-        status = {
-            "repo_available": REPO_PATH.exists(),
-            "model_available": False,
-            "arena_available": False,
-            "repo_path": str(REPO_PATH),
-            "available_models": []
-        }
-        if status["repo_available"]:
-            for model in DEFAULT_CONFIG["model_configs"]:
-                model_path = REPO_PATH / "model_hub" / model
-                if model_path.exists():
-                    status["available_models"].append(model)
-            status["model_available"] = len(status["available_models"]) > 0
-        return status
-
-    def generate_mock_pdb(sequence: str, output_path: Path) -> bool:
-        try:
-            pdb_lines = [
-                "HEADER    RNA STRUCTURE ENSEMBLE MOCK           01-JAN-25   MOCK",
-                "REMARK 350 MOCK ENSEMBLE STRUCTURE FOR TESTING"
-            ]
-
-            # Add random variation for ensemble diversity
-            variation = random.uniform(-1, 1)
-            atom_id = 1
-            for i, nucleotide in enumerate(sequence, 1):
-                x, y, z = i * 3.8, variation, variation * 0.5
-                pdb_lines.extend([
-                    f"ATOM  {atom_id:5d}  P     {nucleotide} A{i:4d}    {x:8.3f}{y:8.3f}{z:8.3f}  1.00 20.00           P",
-                    f"ATOM  {atom_id+1:5d}  C4'   {nucleotide} A{i:4d}    {x+1:8.3f}{y:8.3f}{z:8.3f}  1.00 20.00           C",
-                ])
-                atom_id += 2
-
-            pdb_lines.append("END")
-            with open(output_path, 'w') as f:
-                f.write('\n'.join(pdb_lines))
-            return True
-        except Exception:
-            return False
+else:
+    from basic_prediction import (
+        load_fasta,
+        validate_rna_sequence,
+        setup_directories,
+        check_drfold2_availability,
+        generate_mock_pdb,
+    )
 
 try:
     from drfold2_pipeline import (
@@ -277,7 +213,7 @@ def run_ensemble_prediction(
     dirs = setup_directories(output_path)
 
     # Check DRfold2 availability
-    drfold2_status = check_drfold2_availability()
+    drfold2_status = check_drfold2_availability(repo_path=REPO_PATH)
 
     result_data = {
         "sequence": sequence,

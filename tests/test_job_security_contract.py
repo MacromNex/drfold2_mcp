@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -40,6 +41,7 @@ class JobSecurityContractTest(unittest.TestCase):
         self.sleep_script.write_text(
             """
 import argparse
+import os
 import time
 from pathlib import Path
 
@@ -48,9 +50,10 @@ parser.add_argument("--duration", type=float, default=0.1)
 parser.add_argument("--marker", default="done")
 parser.add_argument("--output", required=True)
 args = parser.parse_args()
-Path(args.output).mkdir(parents=True, exist_ok=True)
+(output := Path(args.output)).mkdir(parents=True, exist_ok=True)
+(output / "worker.pid").write_text(str(os.getpid()))
 time.sleep(args.duration)
-(Path(args.output) / "marker.txt").write_text(args.marker)
+(output / "marker.txt").write_text(args.marker)
 """.lstrip(),
             encoding="utf-8",
         )
@@ -170,6 +173,71 @@ sys.stdout.buffer.flush()
         status = final[submitted["job_id"]]
         self.assertEqual(status.get("status"), "failed")
         self.assertIn("timed out", status.get("error", "").lower())
+
+    def test_new_manager_reconciles_and_reaps_interrupted_running_job(self):
+        parent_script = self.temp_dir / "crash-parent.py"
+        parent_script.write_text(
+            f"""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, {str(ROOT / 'src')!r})
+from jobs.manager import JobManager
+
+manager = JobManager(
+    jobs_dir=Path(sys.argv[1]),
+    output_root=Path(sys.argv[2]),
+    max_concurrent_jobs=1,
+    job_timeout_seconds=60,
+)
+submitted = manager.submit_job(
+    script_path=sys.argv[3],
+    args={{"duration": 30}},
+    job_name="interrupted",
+)
+output_dir = Path(submitted["output_dir"])
+for _ in range(100):
+    if (output_dir / "worker.pid").is_file():
+        break
+    time.sleep(0.05)
+print(json.dumps(submitted), flush=True)
+os._exit(0)
+""".lstrip(),
+            encoding="utf-8",
+        )
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(parent_script),
+                str(self.jobs_dir),
+                str(self.output_root),
+                str(self.sleep_script),
+            ],
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        job_id = json.loads(completed.stdout)["job_id"]
+        worker_pid_path = self.output_root / job_id / "worker.pid"
+        worker_pid = int(worker_pid_path.read_text())
+        try:
+            manager = self.manager()
+            status = manager.get_job_status(job_id)
+            self.assertEqual(status["status"], "failed")
+            self.assertIn("interrupted", status.get("error", "").lower())
+            deadline = time.monotonic() + 5
+            while Path(f"/proc/{worker_pid}").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(Path(f"/proc/{worker_pid}").exists())
+        finally:
+            try:
+                os.killpg(worker_pid, 9)
+            except ProcessLookupError:
+                pass
 
     def test_log_output_is_truncated_at_configured_limit(self):
         os.environ["DRFOLD2_MAX_LOG_BYTES"] = "4096"

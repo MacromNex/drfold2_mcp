@@ -30,7 +30,13 @@ fi
 git -C "$REPO_DIR" fetch origin
 git -C "$REPO_DIR" checkout --detach "$DRFOLD2_COMMIT"
 
-if [ ! -d "$REPO_DIR/model_hub/RCLM" ]; then
+MODEL_TREE_VALID=0
+if ./env/bin/python scripts/lib/model_validation.py \
+    --repo "$REPO_DIR" --quiet >/dev/null 2>&1; then
+    MODEL_TREE_VALID=1
+fi
+
+if [ "$MODEL_TREE_VALID" -ne 1 ]; then
     MODEL_ARCHIVE="$REPO_DIR/model_hub.tar.gz"
     MODEL_ARCHIVE_TMP="$MODEL_ARCHIVE.tmp"
     if [ -z "$MODEL_MD5" ]; then
@@ -52,16 +58,25 @@ if [ ! -d "$REPO_DIR/model_hub/RCLM" ]; then
         *) tar -xzvf "$MODEL_ARCHIVE" -C "$REPO_DIR" ;;
     esac
 fi
-test -d "$REPO_DIR/model_hub/RCLM" || {
-    echo "Error: DRfold2 model weights were not installed" >&2
+if ! ./env/bin/python scripts/lib/model_validation.py --repo "$REPO_DIR"; then
+    echo "Error: DRfold2 model weights are incomplete or invalid" >&2
     exit 1
-}
+fi
 
 if [ ! -d "$REPO_DIR/Arena/.git" ]; then
     git clone "$ARENA_REPO_URL" "$REPO_DIR/Arena"
 fi
 git -C "$REPO_DIR/Arena" fetch origin
 git -C "$REPO_DIR/Arena" checkout --detach "$ARENA_COMMIT"
+
+# The pinned Arena Makefile defaults to clang++. Fall back to g++ when clang++
+# is unavailable and the caller has not already selected a compiler.
+if ! command -v clang++ >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1; then
+    case " ${MAKEFLAGS:-} " in
+        *" CC="*) ;;
+        *) export MAKEFLAGS="${MAKEFLAGS:+${MAKEFLAGS} }CC=g++" ;;
+    esac
+fi
 make -C "$REPO_DIR/Arena" Arena
 
 if command -v mamba >/dev/null 2>&1; then

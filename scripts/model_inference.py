@@ -86,6 +86,31 @@ def safe_pickle_load(file_path: Union[str, Path]):
     with file_path.open("rb") as handle:
         return _RestrictedUnpickler(handle, fix_imports=False).load()
 
+
+def _output_snapshot(output_dir: Path, model_config: str) -> dict[Path, tuple[int, int]]:
+    return {
+        path.resolve(): (path.stat().st_mtime_ns, path.stat().st_size)
+        for path in output_dir.glob(f"{model_config}*")
+        if path.is_file()
+    }
+
+
+def _new_output_files(
+    output_dir: Path,
+    model_config: str,
+    before: dict[Path, tuple[int, int]],
+) -> set[Path]:
+    return {
+        path.resolve()
+        for path in output_dir.glob(f"{model_config}*")
+        if path.is_file()
+        and (
+            path.resolve() not in before
+            or (path.stat().st_mtime_ns, path.stat().st_size)
+            != before[path.resolve()]
+        )
+    }
+
 # ==============================================================================
 # Path Configuration
 # ==============================================================================
@@ -94,50 +119,22 @@ MCP_ROOT = SCRIPT_DIR.parent
 REPO_PATH = MCP_ROOT / "repo" / "DRfold2"
 
 # ==============================================================================
-# Shared Functions (reuse from basic_prediction)
+# Shared Functions
 # ==============================================================================
-try:
+if __package__:
     from .basic_prediction import (
-        load_fasta, validate_rna_sequence, check_drfold2_availability
+        load_fasta,
+        validate_rna_sequence,
+        check_drfold2_availability,
     )
-except ImportError:
-    # Inline simplified versions
-    def load_fasta(file_path: Path) -> Dict[str, str]:
-        sequences = {}
-        with open(file_path, 'r') as f:
-            header = None
-            sequence = []
-            for line in f:
-                line = line.strip()
-                if line.startswith('>'):
-                    if header:
-                        sequences[header] = ''.join(sequence)
-                    header = line[1:]
-                    sequence = []
-                else:
-                    sequence.append(line)
-            if header:
-                sequences[header] = ''.join(sequence)
-        return sequences
-
-    def validate_rna_sequence(sequence: str) -> bool:
-        valid_nucleotides = set('AUGCU')
-        return all(c.upper() in valid_nucleotides for c in sequence)
-
-    def check_drfold2_availability() -> Dict[str, Any]:
-        status = {
-            "repo_available": REPO_PATH.exists(),
-            "model_available": False,
-            "available_models": [],
-            "repo_path": str(REPO_PATH)
-        }
-        if status["repo_available"]:
-            for model in DEFAULT_CONFIG["available_models"]:
-                model_path = REPO_PATH / "model_hub" / model
-                if model_path.exists():
-                    status["available_models"].append(model)
-            status["model_available"] = len(status["available_models"]) > 0
-        return status
+    from .lib.model_validation import missing_model_artifacts
+else:
+    from basic_prediction import (
+        load_fasta,
+        validate_rna_sequence,
+        check_drfold2_availability,
+    )
+    from lib.model_validation import missing_model_artifacts
 
 # ==============================================================================
 # Model Inference Functions
@@ -295,9 +292,16 @@ def check_model_availability(model_config: str) -> Dict[str, Any]:
 
     # Check model directory
     model_path = REPO_PATH / "model_hub" / model_config
-    if model_path.exists():
+    if model_path.is_dir():
         model_info["model_path"] = str(model_path)
-        model_info["available"] = script_path.exists()
+        missing = missing_model_artifacts(
+            REPO_PATH, (model_config,)
+        )
+        model_info["available"] = script_path.exists() and not missing
+        if missing:
+            model_info["issues"].append(
+                f"Model directory is incomplete ({len(missing)} required files missing)"
+            )
     else:
         model_info["issues"].append(f"Model directory not found: {model_path}")
 
@@ -333,7 +337,7 @@ def run_model_inference(
         >>> print(result['result']['model_info'])
     """
     # Setup
-    input_file = Path(input_file)
+    input_file = Path(input_file).resolve()
     config = {**DEFAULT_CONFIG, **(config or {}), **kwargs}
 
     if not input_file.exists():
@@ -366,11 +370,7 @@ def run_model_inference(
     model_config = config["model_config"]
     model_info = check_model_availability(model_config)
     drfold2_status = check_drfold2_availability()
-    before = {
-        path.resolve(): (path.stat().st_mtime_ns, path.stat().st_size)
-        for path in output_path.glob(f"{model_config}*")
-        if path.is_file()
-    }
+    before = _output_snapshot(output_path, model_config)
 
     result_data = {
         "sequence": sequence,
@@ -391,10 +391,14 @@ def run_model_inference(
         try:
             print(f"Running DRfold2 model inference with {model_config}...")
             success = _run_drfold2_inference(
-                input_file, output_path, config, model_info
+                input_file, output_path, config, model_info, before
             )
             if success:
                 result_data["inference_method"] = "drfold2"
+            else:
+                result_data["error"] = (
+                    "DRfold2 inference produced no new output files"
+                )
         except Exception as e:
             print(f"DRfold2 inference failed: {e}")
             success = False
@@ -410,16 +414,9 @@ def run_model_inference(
 
     # Analyze outputs if requested
     if success and config.get("analyze_output", True):
-        generated_files = {
-            path.resolve()
-            for path in output_path.glob(f"{model_config}*")
-            if path.is_file()
-            and (
-                path.resolve() not in before
-                or (path.stat().st_mtime_ns, path.stat().st_size)
-                != before[path.resolve()]
-            )
-        }
+        generated_files = _new_output_files(
+            output_path, model_config, before
+        )
         analysis = analyze_inference_output(
             output_path,
             model_config,
@@ -442,7 +439,11 @@ def run_model_inference(
     }
 
 def _run_drfold2_inference(
-    input_file: Path, output_dir: Path, config: Dict, model_info: Dict
+    input_file: Path,
+    output_dir: Path,
+    config: Dict,
+    model_info: Dict,
+    before: dict[Path, tuple[int, int]],
 ) -> bool:
     """Run actual DRfold2 model inference."""
     try:
@@ -473,9 +474,7 @@ def _run_drfold2_inference(
             print(f"STDERR: {result.stderr}")
             return False
 
-        # Check for output files
-        output_files = list(output_dir.glob(f"{model_config}*"))
-        return len(output_files) > 0
+        return bool(_new_output_files(output_dir, model_config, before))
 
     except subprocess.TimeoutExpired:
         print("Model inference timed out")
