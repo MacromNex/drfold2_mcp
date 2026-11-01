@@ -15,11 +15,16 @@ Example:
 import os
 import sys
 import argparse
+import subprocess
 from pathlib import Path
 
-# Add DRfold2 to path
-repo_path = Path(__file__).parent.parent / "repo" / "DRfold2"
+# Add project scripts and DRfold2 to path
+project_root = Path(__file__).resolve().parent.parent
+repo_path = project_root / "repo" / "DRfold2"
+sys.path.insert(0, str(project_root / "scripts"))
 sys.path.insert(0, str(repo_path))
+
+from model_inference import safe_pickle_load
 
 def run_model_inference(fasta_file, output_dir, model_config="cfg_95", device="cpu"):
     """
@@ -34,7 +39,6 @@ def run_model_inference(fasta_file, output_dir, model_config="cfg_95", device="c
     try:
         import torch
         import numpy as np
-        from subprocess import Popen, PIPE, STDOUT
 
         # Set device
         if device == "cuda" and not torch.cuda.is_available():
@@ -82,16 +86,22 @@ def run_model_inference(fasta_file, output_dir, model_config="cfg_95", device="c
         print(f"Output prefix: {output_prefix}")
 
         # Run inference
-        cmd = f'python {dlmain} {device} {fasta_file} {output_prefix} {mdir}'
+        cmd = [
+            sys.executable,
+            dlmain,
+            device,
+            fasta_file,
+            output_prefix,
+            mdir,
+        ]
         print(f"Command: {cmd}")
 
-        p = Popen(cmd, shell=True, stdin=PIPE, stdout=PIPE, stderr=STDOUT, cwd=exp_dir)
-        output, error = p.communicate()
-
-        if p.returncode != 0:
+        result = subprocess.run(
+            cmd, cwd=exp_dir, capture_output=True, text=True
+        )
+        if result.returncode != 0:
             print(f"Error running model inference:")
-            if output:
-                print(output.decode())
+            print(result.stderr or result.stdout)
             return False
 
         print("Model inference completed successfully!")
@@ -140,10 +150,7 @@ def analyze_model_outputs(output_dir, model_config):
         try:
             print(f"\nExamining {ret_files[0]}:")
 
-            # Try to load as pickle
-            import pickle
-            with open(ret_file, 'rb') as f:
-                data = pickle.load(f)
+            data = safe_pickle_load(ret_file)
 
             print(f"  Data type: {type(data)}")
 

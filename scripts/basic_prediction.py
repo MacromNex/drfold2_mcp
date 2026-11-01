@@ -20,7 +20,6 @@ import argparse
 import os
 import sys
 import shutil
-import subprocess
 import tempfile
 import json
 from pathlib import Path
@@ -51,16 +50,104 @@ DEFAULT_CONFIG = {
     "output_formats": ["pdb", "ret"]
 }
 
+MODEL_CONFIGS = {"cfg_95", "cfg_96", "cfg_97", "cfg_99"}
+
 # ==============================================================================
 # Path Configuration
 # ==============================================================================
 SCRIPT_DIR = Path(__file__).parent
 MCP_ROOT = SCRIPT_DIR.parent
 REPO_PATH = MCP_ROOT / "repo" / "DRfold2"
+RUNTIME_TMP_ROOT = MCP_ROOT / ".pipeline" / "runtime-tmp"
+
+try:
+    from drfold2_pipeline import PipelineError, run_command, run_relaxation_pipeline
+except ImportError:
+    from .drfold2_pipeline import (
+        PipelineError,
+        run_command,
+        run_relaxation_pipeline,
+    )
+
+try:
+    from lib.model_validation import arena_is_executable, model_config_complete
+except ImportError:
+    from .lib.model_validation import (
+        arena_is_executable,
+        model_config_complete,
+    )
 
 # ==============================================================================
 # Inlined Utility Functions (simplified from repo)
 # ==============================================================================
+def normalize_config(
+    config: Optional[Dict[str, Any]],
+    overrides: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Flatten documented nested keys and validate effective settings."""
+    if config is not None and not isinstance(config, dict):
+        raise ValueError("config must be a mapping")
+    supplied = config or {}
+    result = dict(DEFAULT_CONFIG)
+
+    aliases = {
+        ("model", "config"): "model_config",
+        ("model", "model_config"): "model_config",
+        ("model", "device"): "device",
+        ("models", "default_config"): "model_config",
+        ("processing", "timeout"): "timeout",
+        ("processing", "use_mock"): "use_mock",
+        ("processing", "force_field_steps"): "force_field_steps",
+        ("global", "device"): "device",
+        ("global", "timeout"): "timeout",
+        ("global", "use_mock"): "use_mock",
+        ("output", "formats"): "output_formats",
+    }
+    for (section, key), target in aliases.items():
+        section_value = supplied.get(section)
+        if isinstance(section_value, dict) and key in section_value:
+            result[target] = section_value[key]
+
+    known_keys = set(DEFAULT_CONFIG)
+    for key in known_keys:
+        if key in supplied:
+            result[key] = supplied[key]
+    for key, value in (overrides or {}).items():
+        if key in known_keys:
+            result[key] = value
+
+    if result["model_config"] not in MODEL_CONFIGS:
+        raise ValueError(
+            f"Unsupported model_config {result['model_config']!r}; "
+            f"expected one of {sorted(MODEL_CONFIGS)}"
+        )
+    if result["device"] not in {"cpu", "cuda"}:
+        raise ValueError("device must be 'cpu' or 'cuda'")
+    if not isinstance(result["use_mock"], bool):
+        raise ValueError("use_mock must be a boolean")
+    try:
+        result["timeout"] = float(result["timeout"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("timeout must be a positive number") from exc
+    if result["timeout"] <= 0:
+        raise ValueError("timeout must be a positive number")
+    try:
+        result["force_field_steps"] = int(result["force_field_steps"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("force_field_steps must be a positive integer") from exc
+    if result["force_field_steps"] <= 0:
+        raise ValueError("force_field_steps must be a positive integer")
+    if (
+        not isinstance(result["output_formats"], list)
+        or not result["output_formats"]
+        or not all(
+            isinstance(item, str) and item
+            for item in result["output_formats"]
+        )
+    ):
+        raise ValueError("output_formats must be a non-empty list of strings")
+    return result
+
 def load_fasta(file_path: Path) -> Dict[str, str]:
     """Load FASTA file. Simplified from repo utilities."""
     sequences = {}
@@ -102,30 +189,45 @@ def setup_directories(output_dir: Path) -> Dict[str, Path]:
 
     return dirs
 
-def check_drfold2_availability() -> Dict[str, Any]:
+def check_drfold2_availability(
+    repo_path: Optional[Union[str, Path]] = None,
+    model_config: Optional[str] = None,
+) -> Dict[str, Any]:
     """Check if DRfold2 repository and models are available."""
+    repository = Path(repo_path) if repo_path is not None else REPO_PATH
+    selected_model = model_config or DEFAULT_CONFIG["model_config"]
     status = {
         "repo_available": False,
         "model_available": False,
         "arena_available": False,
-        "repo_path": str(REPO_PATH),
+        "repo_path": str(repository),
         "model_path": None,
-        "arena_path": None
+        "arena_path": None,
+        "available_models": [],
+        "missing_models": [],
     }
 
     # Check repository
-    if REPO_PATH.exists() and REPO_PATH.is_dir():
+    if repository.exists() and repository.is_dir():
         status["repo_available"] = True
 
         # Check model directory
-        model_path = REPO_PATH / "model_hub" / DEFAULT_CONFIG["model_config"]
-        if model_path.exists():
+        model_path = repository / "model_hub" / selected_model
+        if model_path.is_dir() and model_config_complete(
+            repository, selected_model
+        ):
             status["model_available"] = True
             status["model_path"] = str(model_path)
 
+        for config in sorted(MODEL_CONFIGS):
+            if model_config_complete(repository, config):
+                status["available_models"].append(config)
+            else:
+                status["missing_models"].append(config)
+
         # Check Arena executable
-        arena_path = REPO_PATH / "Arena" / "Arena"
-        if arena_path.exists():
+        arena_path = repository / "Arena" / "Arena"
+        if arena_is_executable(repository):
             status["arena_available"] = True
             status["arena_path"] = str(arena_path)
 
@@ -192,8 +294,8 @@ def run_basic_prediction(
         >>> print(result['output_file'])
     """
     # Setup
-    input_file = Path(input_file)
-    config = {**DEFAULT_CONFIG, **(config or {}), **kwargs}
+    input_file = Path(input_file).resolve()
+    config = normalize_config(config, kwargs)
 
     if not input_file.exists():
         raise FileNotFoundError(f"Input file not found: {input_file}")
@@ -214,7 +316,10 @@ def run_basic_prediction(
         raise ValueError(f"Invalid RNA sequence: contains non-RNA nucleotides")
 
     # Check DRfold2 availability
-    drfold2_status = check_drfold2_availability()
+    drfold2_status = check_drfold2_availability(
+        repo_path=REPO_PATH,
+        model_config=config["model_config"],
+    )
 
     # Determine output path
     if output_file:
@@ -239,6 +344,8 @@ def run_basic_prediction(
             try:
                 # Attempt real DRfold2 prediction
                 success = _run_drfold2_prediction(input_file, output_path, config, drfold2_status)
+                if success:
+                    result_data["prediction_method"] = "drfold2"
             except Exception as e:
                 print(f"DRfold2 prediction failed: {e}")
                 success = False
@@ -275,8 +382,11 @@ def _run_drfold2_prediction(input_file: Path, output_path: Path, config: Dict, d
         model_config = config["model_config"]
         device = config["device"]
 
-        # Create temporary directory for DRfold2 outputs
-        with tempfile.TemporaryDirectory() as temp_dir:
+        # Keep temporary DRfold2 work inside the dedicated /data1024 tree.
+        RUNTIME_TMP_ROOT.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix="basic-prediction-", dir=str(RUNTIME_TMP_ROOT)
+        ) as temp_dir:
             temp_path = Path(temp_dir)
             dirs = setup_directories(temp_path)
 
@@ -288,44 +398,43 @@ def _run_drfold2_prediction(input_file: Path, output_path: Path, config: Dict, d
             if not dlmain.exists() or not mdir.exists():
                 return False
 
-            # Step 1: Run model inference
-            cmd = [
-                sys.executable, str(dlmain), device,
-                str(input_file), str(output_prefix), str(mdir)
-            ]
-
-            print(f"Running: {' '.join(cmd)}")
-            result = subprocess.run(
-                cmd, cwd=str(repo_path), capture_output=True,
-                text=True, timeout=config.get("timeout", 300)
+            timeout = float(config.get("timeout", 300))
+            print(f"Running DRfold2 inference with {model_config}")
+            run_command(
+                [
+                    sys.executable,
+                    dlmain,
+                    device,
+                    input_file,
+                    output_prefix,
+                    mdir,
+                ],
+                cwd=repo_path,
+                timeout=timeout,
+                label="DRfold2 inference",
             )
 
-            if result.returncode != 0:
-                print(f"Model inference failed: {result.stderr}")
-                return False
-
             # Check for output files
-            ret_files = list(dirs['rets'].glob("*.ret"))
+            ret_files = sorted(dirs['rets'].glob("*.ret"))
             if not ret_files:
                 print("No .ret files generated")
                 return False
 
-            # For basic prediction, just copy the first generated structure
-            # In full implementation, this would run selection/optimization/relaxation
+            final_file = run_relaxation_pipeline(
+                repo_path=repo_path,
+                fasta_file=input_file,
+                ret_dir=dirs["rets"],
+                fold_dir=dirs["folds"],
+                relax_dir=dirs["relax"],
+                cluster=ret_files,
+                index=1,
+                output_name="model_1.pdb",
+                timeout=timeout,
+            )
+            shutil.copy2(final_file, output_path)
+            return output_path.is_file() and output_path.stat().st_size > 0
 
-            # Look for any PDB files generated
-            pdb_files = list(temp_path.rglob("*.pdb"))
-            if pdb_files:
-                shutil.copy2(pdb_files[0], output_path)
-                return True
-            else:
-                # Generate simple structure from .ret file (mock for now)
-                return generate_mock_pdb("MOCK", output_path)
-
-    except subprocess.TimeoutExpired:
-        print("Prediction timed out")
-        return False
-    except Exception as e:
+    except (PipelineError, OSError, ValueError) as e:
         print(f"Prediction failed: {e}")
         return False
 
@@ -340,9 +449,9 @@ def main():
     parser.add_argument('--input', '-i', required=True, help='Input FASTA file path')
     parser.add_argument('--output', '-o', help='Output PDB file path')
     parser.add_argument('--config', '-c', help='Config file (JSON)')
-    parser.add_argument('--use-mock', action='store_true', help='Use mock prediction for testing')
-    parser.add_argument('--device', '-d', choices=['cpu', 'cuda'], default='cpu', help='Device for computation')
-    parser.add_argument('--model', '-m', default='cfg_95', help='Model configuration to use')
+    parser.add_argument('--use-mock', action='store_true', default=None, help='Use mock prediction for testing')
+    parser.add_argument('--device', '-d', choices=['cpu', 'cuda'], default=None, help='Device for computation')
+    parser.add_argument('--model', '-m', default=None, help='Model configuration to use')
 
     args = parser.parse_args()
 
@@ -354,12 +463,13 @@ def main():
     else:
         config = {}
 
-    # Override config with CLI arguments
-    config.update({
-        "device": args.device,
-        "model_config": args.model,
-        "use_mock": args.use_mock
-    })
+    # Only explicitly supplied CLI arguments override the configuration file.
+    if args.device is not None:
+        config["device"] = args.device
+    if args.model is not None:
+        config["model_config"] = args.model
+    if args.use_mock is not None:
+        config["use_mock"] = args.use_mock
 
     try:
         # Run prediction

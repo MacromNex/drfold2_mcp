@@ -1,0 +1,9 @@
+.git
+.pipeline
+env
+repo
+jobs
+results
+**/__pycache__
+**/*.pyc
+**/.pytest_cache

@@ -15,6 +15,7 @@ Example:
 import os
 import sys
 import argparse
+import subprocess
 from pathlib import Path
 
 # Add DRfold2 to path
@@ -41,7 +42,6 @@ def run_ensemble_prediction(fasta_file, output_dir, device="cpu", max_models=5):
     try:
         import torch
         import numpy as np
-        from subprocess import Popen, PIPE, STDOUT
 
         # Set device
         if device == "cuda" and not torch.cuda.is_available():
@@ -77,14 +77,24 @@ def run_ensemble_prediction(fasta_file, output_dir, device="cpu", max_models=5):
                     continue
 
                 print(f"Running model {i+1}/{len(dlexps)}: {dlexp}")
-                cmd = f'python {dlmain} {device} {fasta_file} {ret_dir}/{dlexp}_ {mdir}'
+                cmd = [
+                    sys.executable,
+                    dlmain,
+                    device,
+                    fasta_file,
+                    os.path.join(ret_dir, f"{dlexp}_"),
+                    mdir,
+                ]
                 print(f"Command: {cmd}")
 
-                p = Popen(cmd, shell=True, stdin=PIPE, stdout=PIPE, stderr=STDOUT, cwd=exp_dir)
-                output, error = p.communicate()
-
-                if p.returncode != 0:
-                    print(f"Warning: Model {dlexp} failed: {output.decode() if output else 'Unknown error'}")
+                result = subprocess.run(
+                    cmd, cwd=exp_dir, capture_output=True, text=True
+                )
+                if result.returncode != 0:
+                    print(
+                        f"Warning: Model {dlexp} failed: "
+                        f"{result.stderr or result.stdout}"
+                    )
 
             # Mark generation as done
             with open(os.path.join(ret_dir, 'done'), 'w') as f:
@@ -112,10 +122,9 @@ def run_ensemble_prediction(fasta_file, output_dir, device="cpu", max_models=5):
         clufile = os.path.join(folddir, 'clu.txt')
 
         # Run clustering
-        cmd = f'python {clupy} {ret_dir} {clufile}'
+        cmd = [sys.executable, clupy, ret_dir, clufile]
         print(f"Running clustering: {cmd}")
-        p = Popen(cmd, shell=True, stdin=PIPE, stdout=PIPE, stderr=STDOUT, cwd=exp_dir)
-        output, error = p.communicate()
+        subprocess.run(cmd, cwd=exp_dir, capture_output=True, text=True)
 
         if not os.path.isfile(clufile):
             print("Warning: Clustering failed. Proceeding with single model prediction.")
@@ -152,17 +161,28 @@ def run_ensemble_prediction(fasta_file, output_dir, device="cpu", max_models=5):
             # Selection for this cluster
             save_prefix = os.path.join(folddir, f'sel_{i+1}')
             optsaveprefix = os.path.join(folddir, f'opt_{i+1}')
-            ret_str = ' '.join(cluster)
-
             # Selection
-            cmd = f'python {selpython} {fasta_file} {config_sel} {save_prefix} {ret_str}'
-            p = Popen(cmd, shell=True, stdin=PIPE, stdout=PIPE, stderr=STDOUT, cwd=exp_dir)
-            output, error = p.communicate()
+            cmd = [
+                sys.executable,
+                selpython,
+                fasta_file,
+                config_sel,
+                save_prefix,
+                *cluster,
+            ]
+            subprocess.run(cmd, cwd=exp_dir, capture_output=True, text=True)
 
             # Optimization
-            cmd = f'python {optpython} {fasta_file} {optsaveprefix} {ret_dir} {save_prefix} {foldconfig}'
-            p = Popen(cmd, shell=True, stdin=PIPE, stdout=PIPE, stderr=STDOUT, cwd=exp_dir)
-            output, error = p.communicate()
+            cmd = [
+                sys.executable,
+                optpython,
+                fasta_file,
+                optsaveprefix,
+                ret_dir,
+                save_prefix,
+                foldconfig,
+            ]
+            subprocess.run(cmd, cwd=exp_dir, capture_output=True, text=True)
 
             # Find optimized model
             opt_files = [f for f in os.listdir(folddir) if f.startswith(f'opt_{i+1}')]
@@ -175,11 +195,12 @@ def run_ensemble_prediction(fasta_file, output_dir, device="cpu", max_models=5):
 
             # Structure relaxation
             if os.path.isfile(arena):
-                cmd = f'{arena} {cgpdb} {savepdb} 7'
-                p = Popen(cmd, shell=True, stdin=PIPE, stdout=PIPE, stderr=STDOUT, cwd=exp_dir)
-                output, error = p.communicate()
+                cmd = [arena, cgpdb, savepdb, "7"]
+                result = subprocess.run(
+                    cmd, cwd=exp_dir, capture_output=True, text=True
+                )
 
-                if os.path.isfile(savepdb):
+                if result.returncode == 0 and os.path.isfile(savepdb):
                     print(f"Model {i+1} saved to: {savepdb}")
                     generated_models += 1
                 else:

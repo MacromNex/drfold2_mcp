@@ -8,7 +8,7 @@ Provides both synchronous and asynchronous APIs for all operations.
 
 from fastmcp import FastMCP
 from pathlib import Path
-from typing import Optional, List
+from typing import Optional, List, Literal
 import sys
 import tempfile
 import json
@@ -27,7 +27,7 @@ from loguru import logger
 try:
     from basic_prediction import run_basic_prediction
     from structure_refinement import run_structure_refinement
-    from model_inference import run_model_inference
+    from model_inference import run_model_inference as _run_model_inference
     from ensemble_prediction import run_ensemble_prediction
 
     # Import shared library functions
@@ -43,6 +43,36 @@ except ImportError as e:
 
 # Create MCP server
 mcp = FastMCP("DRfold2")
+
+MODEL_CONFIGS = {"cfg_95", "cfg_96", "cfg_97", "cfg_99"}
+DEVICES = {"cpu", "cuda"}
+
+
+def _error(message: str, **details) -> dict:
+    return {"status": "error", "error": message, **details}
+
+
+def _validate_model_config(model_config: str) -> None:
+    if model_config not in MODEL_CONFIGS:
+        raise ValueError(
+            f"Unsupported model_config {model_config!r}; "
+            f"expected one of {sorted(MODEL_CONFIGS)}"
+        )
+
+
+def _validate_device(device: str) -> None:
+    if device not in DEVICES:
+        raise ValueError(
+            f"Unsupported device {device!r}; expected one of {sorted(DEVICES)}"
+        )
+
+
+def _require_successful_result(result: dict) -> str | None:
+    if result.get("success"):
+        return None
+    nested = result.get("result", {})
+    detail = nested.get("error") or result.get("error") or "operation failed"
+    return str(detail)
 
 # ==============================================================================
 # Job Management Tools (for async operations)
@@ -123,6 +153,7 @@ def predict_rna_structure(
     input_file: str,
     output_file: Optional[str] = None,
     model_config: str = "cfg_95",
+    device: Literal["cpu", "cuda"] = "cpu",
     use_mock: bool = False
 ) -> dict:
     """
@@ -135,6 +166,7 @@ def predict_rna_structure(
         input_file: Path to FASTA file containing RNA sequence
         output_file: Optional path to save predicted structure (PDB format)
         model_config: DRfold2 model configuration (cfg_95, cfg_96, cfg_97, cfg_99)
+        device: Compute device, "cpu" or "cuda"
         use_mock: Use mock prediction for testing (default: False)
 
     Returns:
@@ -147,20 +179,28 @@ def predict_rna_structure(
         return {"status": "error", "error": "DRfold2 scripts not available"}
 
     try:
+        _validate_model_config(model_config)
+        _validate_device(device)
         result = run_basic_prediction(
             input_file=input_file,
             output_file=output_file,
             config={
                 "model_config": model_config,
+                "device": device,
                 "use_mock": use_mock
             }
         )
+        failure = _require_successful_result(result)
+        if failure or not result.get("output_file"):
+            return _error(failure or "Prediction did not produce a structure file")
 
         return {
             "status": "success",
             "structure_file": result.get("output_file"),
             "sequence_length": result.get("result", {}).get("sequence_length"),
-            "prediction_method": "drfold2_basic",
+            "prediction_method": result.get("result", {}).get(
+                "prediction_method"
+            ),
             "model_config": model_config,
             "metadata": result.get("metadata", {})
         }
@@ -202,6 +242,8 @@ def refine_rna_structure(
         return {"status": "error", "error": "DRfold2 scripts not available"}
 
     try:
+        if steps <= 0:
+            raise ValueError("steps must be a positive integer")
         result = run_structure_refinement(
             input_file=input_file,
             output_file=output_file,
@@ -210,12 +252,17 @@ def refine_rna_structure(
                 "use_mock": use_mock
             }
         )
+        failure = _require_successful_result(result)
+        if failure or not result.get("output_file"):
+            return _error(failure or "Refinement did not produce a structure file")
 
+        result_data = result.get("result", {})
         return {
             "status": "success",
             "refined_structure": result.get("output_file"),
-            "refinement_method": result.get("result", {}).get("method", "unknown"),
-            "steps_completed": result.get("result", {}).get("steps", steps),
+            "refinement_method": result_data.get("refinement_method"),
+            "steps_requested": steps,
+            "steps_completed": result_data.get("steps_completed"),
             "metadata": result.get("metadata", {})
         }
 
@@ -230,6 +277,7 @@ def run_model_inference(
     input_file: str,
     output_dir: Optional[str] = None,
     model_config: str = "cfg_95",
+    device: Literal["cpu", "cuda"] = "cpu",
     analyze_output: bool = True,
     use_mock: bool = False
 ) -> dict:
@@ -243,6 +291,7 @@ def run_model_inference(
         input_file: Path to FASTA file containing RNA sequence
         output_dir: Optional directory to save inference outputs
         model_config: Model to use (cfg_95, cfg_96, cfg_97, cfg_99)
+        device: Compute device, "cpu" or "cuda"
         analyze_output: Whether to analyze generated outputs (default: True)
         use_mock: Use mock inference for testing (default: False)
 
@@ -256,15 +305,21 @@ def run_model_inference(
         return {"status": "error", "error": "DRfold2 scripts not available"}
 
     try:
-        result = run_model_inference(
+        _validate_model_config(model_config)
+        _validate_device(device)
+        result = _run_model_inference(
             input_file=input_file,
             output_dir=output_dir,
             config={
                 "model_config": model_config,
-                "analyze": analyze_output,
+                "device": device,
+                "analyze_output": analyze_output,
                 "use_mock": use_mock
             }
         )
+        failure = _require_successful_result(result)
+        if failure or not result.get("output_dir"):
+            return _error(failure or "Model inference did not produce an output directory")
 
         return {
             "status": "success",
@@ -289,7 +344,9 @@ def submit_ensemble_prediction(
     input_file: str,
     output_dir: Optional[str] = None,
     max_models: int = 4,
-    job_name: Optional[str] = None
+    job_name: Optional[str] = None,
+    device: Literal["cpu", "cuda"] = "cpu",
+    use_mock: bool = False
 ) -> dict:
     """
     Submit ensemble RNA structure prediction for background processing.
@@ -303,6 +360,7 @@ def submit_ensemble_prediction(
         output_dir: Directory to save ensemble outputs
         max_models: Maximum number of models to use (default: 4)
         job_name: Optional name for the job (for easier tracking)
+        device: Compute device, "cpu" or "cuda"
 
     Returns:
         Dictionary with job_id for tracking. Use:
@@ -313,24 +371,37 @@ def submit_ensemble_prediction(
     Example:
         submit_ensemble_prediction("sequence.fasta", "ensemble_out", max_models=3)
     """
-    script_path = str(SCRIPTS_DIR / "ensemble_prediction.py")
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args={
-            "input": input_file,
-            "output_dir": output_dir,
-            "max_models": max_models
-        },
-        job_name=job_name or f"ensemble_{Path(input_file).stem}"
-    )
+    try:
+        resolved_input = str(Path(input_file).resolve())
+        if not Path(resolved_input).is_file():
+            return _error(f"Input file not found: {resolved_input}")
+        if max_models <= 0:
+            return _error("max_models must be a positive integer")
+        _validate_device(device)
+        script_path = str(SCRIPTS_DIR / "ensemble_prediction.py")
+        return job_manager.submit_job(
+            script_path=script_path,
+            args={
+                "input": resolved_input,
+                "max_models": max_models,
+                "device": device,
+                "use_mock": use_mock,
+            },
+            output_dir=output_dir,
+            job_name=job_name or f"ensemble_{Path(resolved_input).stem}",
+        )
+    except Exception as exc:
+        logger.error(f"Ensemble submission failed: {exc}")
+        return _error(str(exc))
 
 @mcp.tool()
 def submit_batch_rna_prediction(
     input_files: List[str],
     output_dir: Optional[str] = None,
     model_config: str = "cfg_95",
-    job_name: Optional[str] = None
+    job_name: Optional[str] = None,
+    device: Literal["cpu", "cuda"] = "cpu",
+    use_mock: bool = False
 ) -> dict:
     """
     Submit batch RNA structure prediction for multiple sequences.
@@ -343,6 +414,7 @@ def submit_batch_rna_prediction(
         output_dir: Directory to save all outputs
         model_config: Model configuration to use for all predictions
         job_name: Optional name for the batch job
+        device: Compute device, "cpu" or "cuda"
 
     Returns:
         Dictionary with job_id for tracking the batch job
@@ -350,24 +422,30 @@ def submit_batch_rna_prediction(
     Example:
         submit_batch_rna_prediction(["seq1.fasta", "seq2.fasta"], "batch_out")
     """
-    script_path = str(SCRIPTS_DIR / "basic_prediction.py")
-
-    # Create a batch processing script call
-    # Note: This would need a batch wrapper script or modification to basic_prediction.py
-    # For now, we'll process the first file and note this limitation
-
-    if not input_files:
-        return {"status": "error", "error": "No input files provided"}
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args={
-            "input": input_files[0],  # Process first file for now
-            "output_dir": output_dir,
-            "model_config": model_config
-        },
-        job_name=job_name or f"batch_{len(input_files)}_sequences"
-    )
+    try:
+        if not input_files:
+            return _error("No input files provided")
+        _validate_model_config(model_config)
+        _validate_device(device)
+        resolved_inputs = [str(Path(item).resolve()) for item in input_files]
+        missing = [item for item in resolved_inputs if not Path(item).is_file()]
+        if missing:
+            return _error("Input files not found", missing=missing)
+        script_path = str(SCRIPTS_DIR / "batch_prediction.py")
+        return job_manager.submit_job(
+            script_path=script_path,
+            args={
+                "inputs": resolved_inputs,
+                "model": model_config,
+                "device": device,
+                "use_mock": use_mock,
+            },
+            output_dir=output_dir,
+            job_name=job_name or f"batch_{len(resolved_inputs)}_sequences",
+        )
+    except Exception as exc:
+        logger.error(f"Batch submission failed: {exc}")
+        return _error(str(exc))
 
 @mcp.tool()
 def submit_comprehensive_analysis(
@@ -375,7 +453,9 @@ def submit_comprehensive_analysis(
     output_dir: Optional[str] = None,
     include_refinement: bool = True,
     include_ensemble: bool = True,
-    job_name: Optional[str] = None
+    job_name: Optional[str] = None,
+    device: Literal["cpu", "cuda"] = "cpu",
+    use_mock: bool = False
 ) -> dict:
     """
     Submit comprehensive RNA analysis pipeline for background processing.
@@ -394,6 +474,7 @@ def submit_comprehensive_analysis(
         include_refinement: Whether to include structure refinement
         include_ensemble: Whether to include ensemble prediction
         job_name: Optional name for the comprehensive job
+        device: Compute device for model-based stages
 
     Returns:
         Dictionary with job_id for tracking the comprehensive analysis
@@ -401,19 +482,28 @@ def submit_comprehensive_analysis(
     Example:
         submit_comprehensive_analysis("sequence.fasta", "comprehensive_out")
     """
-    # For comprehensive analysis, we'll start with ensemble prediction
-    # as it includes multiple prediction steps
-    script_path = str(SCRIPTS_DIR / "ensemble_prediction.py")
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args={
-            "input": input_file,
-            "output_dir": output_dir,
-            "max_models": 4 if include_ensemble else 1
-        },
-        job_name=job_name or f"comprehensive_{Path(input_file).stem}"
-    )
+    try:
+        resolved_input = str(Path(input_file).resolve())
+        if not Path(resolved_input).is_file():
+            return _error(f"Input file not found: {resolved_input}")
+        _validate_device(device)
+        script_path = str(SCRIPTS_DIR / "comprehensive_analysis.py")
+        return job_manager.submit_job(
+            script_path=script_path,
+            args={
+                "input": resolved_input,
+                "model": "cfg_95",
+                "include_refinement": include_refinement,
+                "include_ensemble": include_ensemble,
+                "device": device,
+                "use_mock": use_mock,
+            },
+            output_dir=output_dir,
+            job_name=job_name or f"comprehensive_{Path(resolved_input).stem}",
+        )
+    except Exception as exc:
+        logger.error(f"Comprehensive submission failed: {exc}")
+        return _error(str(exc))
 
 # ==============================================================================
 # Utility Tools
@@ -456,7 +546,7 @@ def validate_rna_fasta(file_path: str) -> dict:
             "sequences": []
         }
 
-        for name, seq in sequences:
+        for name, seq in sequences.items():
             seq_info = {
                 "name": name,
                 "length": len(seq),
@@ -464,13 +554,10 @@ def validate_rna_fasta(file_path: str) -> dict:
                 "issues": []
             }
 
-            # Validate RNA sequence
-            try:
-                validation_result = validate_rna_sequence(seq)
-                seq_info.update(validation_result)
-            except Exception as e:
-                seq_info["valid"] = False
-                seq_info["issues"].append(str(e))
+            is_valid = validate_rna_sequence(seq)
+            seq_info["valid"] = is_valid
+            if not is_valid:
+                seq_info["issues"].append("Sequence contains non-RNA characters")
 
             results["sequences"].append(seq_info)
 

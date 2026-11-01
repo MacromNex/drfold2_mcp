@@ -1,0 +1,34 @@
+services:
+  drfold2:
+    image: drfold2-mcp:audit
+    build:
+      context: .
+      network: none
+    network_mode: none
+    stdin_open: true
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,size=64m
+    volumes:
+      - ${DRFOLD2_RUNTIME:?set DRFOLD2_RUNTIME to the host Python environment}:/opt/drfold2-env:ro
+      - ${DRFOLD2_WORKTREE:-.}:/app:ro
+      - ${DRFOLD2_CONTAINER_WORK:?set DRFOLD2_CONTAINER_WORK to a writable host directory}:/work:rw
+    environment:
+      DRFOLD2_JOBS_DIR: /work/jobs
+      DRFOLD2_OUTPUT_ROOT: /work/output
+      TMPDIR: /work/tmp
+      HOME: /work/home
+      MPLCONFIGDIR: /work/mpl
+      PYTHONPYCACHEPREFIX: /work/pycache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids:
+                - "0"
+              capabilities:
+                - gpu

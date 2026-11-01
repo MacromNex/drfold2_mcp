@@ -38,6 +38,29 @@ DEFAULT_CONFIG = {
     "cleanup_temp": True
 }
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+MCP_ROOT = SCRIPT_DIR.parent
+RUNTIME_TMP_ROOT = MCP_ROOT / ".pipeline" / "runtime-tmp"
+
+RNA_REQUIRED_ATOMS = {
+    "A": {
+        "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'",
+        "N9", "C8", "N7", "C5", "C6", "N6", "N1", "C2", "N3", "C4",
+    },
+    "G": {
+        "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'",
+        "N9", "C8", "N7", "C5", "C6", "O6", "N1", "C2", "N2", "N3", "C4",
+    },
+    "U": {
+        "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'",
+        "N1", "C2", "O2", "N3", "C4", "O4", "C5", "C6",
+    },
+    "C": {
+        "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'",
+        "N1", "C2", "O2", "N3", "C4", "N4", "C5", "C6",
+    },
+}
+
 # ==============================================================================
 # OpenMM Detection and Import
 # ==============================================================================
@@ -107,6 +130,46 @@ def validate_pdb_file(file_path: Path) -> Dict[str, Any]:
 
     return info
 
+def find_incomplete_rna_residues(file_path: Path) -> list[tuple[str, int, str, list[str]]]:
+    """Return retained canonical RNA residues missing required heavy atoms."""
+    chain_residues: Dict[str, Dict[int, Dict[str, Any]]] = {}
+    with open(file_path, "r") as handle:
+        for line in handle:
+            if not line.startswith("ATOM"):
+                continue
+            try:
+                res_num = int(line[22:26])
+            except (ValueError, IndexError):
+                continue
+            residue_name = line[17:20].strip().upper()
+            if residue_name not in RNA_REQUIRED_ATOMS:
+                continue
+            chain = line[21] if len(line) > 21 else "A"
+            residue = chain_residues.setdefault(chain, {}).setdefault(
+                res_num, {"name": residue_name, "atoms": set()}
+            )
+            residue["atoms"].add(line[12:16].strip())
+
+    incomplete = []
+    for chain, residues in chain_residues.items():
+        ordered = sorted(residues)
+        complete_5_prime = [
+            res_num for res_num in ordered if "O5'" in residues[res_num]["atoms"]
+        ]
+        if not complete_5_prime:
+            continue
+        first_res = complete_5_prime[0]
+        for res_num in ordered:
+            if res_num < first_res:
+                continue
+            residue = residues[res_num]
+            missing = RNA_REQUIRED_ATOMS[residue["name"]] - residue["atoms"]
+            if missing:
+                incomplete.append(
+                    (chain, res_num, residue["name"], sorted(missing))
+                )
+    return incomplete
+
 def prepare_pdb_for_openmm(input_file: Path, output_file: Path) -> bool:
     """
     Prepare PDB file for OpenMM by fixing terminal residues.
@@ -116,41 +179,78 @@ def prepare_pdb_for_openmm(input_file: Path, output_file: Path) -> bool:
         with open(input_file, 'r') as f:
             lines = f.readlines()
 
-        # Find residue numbers
-        residue_nums = []
+        # Find chain-specific residues and atom names using fixed PDB columns.
+        residue_atoms: Dict[tuple[str, int, str], set[str]] = {}
         for line in lines:
-            if line.startswith('ATOM'):
-                parts = line.split()
-                if len(parts) >= 6:
-                    residue_nums.append(int(parts[5]))
+            if line.startswith("ATOM"):
+                try:
+                    res_num = int(line[22:26])
+                except (ValueError, IndexError):
+                    continue
+                chain = line[21] if len(line) > 21 else "A"
+                insertion_code = line[26] if len(line) > 26 else " "
+                key = (chain, res_num, insertion_code)
+                residue_atoms.setdefault(key, set()).add(
+                    line[12:16].strip()
+                )
 
-        if not residue_nums:
+        if not residue_atoms:
             return False
 
-        residue_nums = sorted(set(residue_nums))
-        first_res, last_res = residue_nums[0], residue_nums[-1]
+        chains: Dict[str, list[tuple[str, int, str]]] = {}
+        for key in residue_atoms:
+            chains.setdefault(key[0], []).append(key)
+
+        first_residues: set[tuple[str, int, str]] = set()
+        last_residues: set[tuple[str, int, str]] = set()
+        skipped_leading: set[tuple[str, int, str]] = set()
+        for chain, keys in chains.items():
+            ordered = sorted(keys, key=lambda item: (item[1], item[2]))
+            complete = [
+                key for key in ordered if "O5'" in residue_atoms[key]
+            ]
+            if not complete:
+                continue
+            first_key = complete[0]
+            first_residues.add(first_key)
+            last_residues.add(ordered[-1])
+            skipped_leading.update(
+                key for key in ordered if key[1:] < first_key[1:]
+            )
+        if not first_residues:
+            return False
 
         # Process lines
         output_lines = []
         for line in lines:
-            if line.startswith('ATOM'):
-                parts = line.split()
-                if len(parts) >= 6:
-                    atom_name = parts[2]
-                    res_num = int(parts[5])
+            if line.startswith("ATOM"):
+                try:
+                    atom_name = line[12:16].strip()
+                    res_num = int(line[22:26])
+                except (ValueError, IndexError):
+                    continue
+                chain = line[21] if len(line) > 21 else "A"
+                insertion_code = line[26] if len(line) > 26 else " "
+                key = (chain, res_num, insertion_code)
+                if key in skipped_leading:
+                    continue
 
-                    # Skip certain problematic atoms
-                    if ("P" in atom_name and res_num == first_res) or ("H" in atom_name):
-                        continue
+                chars = list(line)
+                if len(chars) >= 20 and key in first_residues:
+                    chars[18:20] = [chars[19], "5"]
+                elif len(chars) >= 20 and key in last_residues:
+                    chars[18:20] = [chars[19], "3"]
+                modified_line = "".join(chars)
 
-                    # Modify terminal residue names for OpenMM
-                    modified_line = line
-                    if res_num == first_res and len(line) > 19:
-                        modified_line = line[:17] + "5" + line[18:]
-                    elif res_num == last_res and len(line) > 19:
-                        modified_line = line[:17] + "3" + line[18:]
+                # The complete 5' phosphate and hydrogens are incompatible with
+                # OpenMM's standard RNA terminal templates.
+                is_first_phosphate = key in first_residues and (
+                    atom_name == "P" or atom_name.startswith("OP")
+                )
+                if is_first_phosphate or "H" in atom_name:
+                    continue
 
-                    output_lines.append(modified_line)
+                output_lines.append(modified_line)
             else:
                 output_lines.append(line)
 
@@ -244,7 +344,10 @@ def refine_structure_with_openmm(
     print(f"Steps: {config['steps']}")
 
     # Create temporary files
-    temp_dir = Path(tempfile.mkdtemp())
+    RUNTIME_TMP_ROOT.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(
+        tempfile.mkdtemp(prefix="structure-refinement-", dir=str(RUNTIME_TMP_ROOT))
+    )
     temp_pdb1 = temp_dir / "prepared.pdb"
     temp_pdb2 = temp_dir / "refined_raw.pdb"
 
@@ -383,12 +486,34 @@ def run_structure_refinement(
     # Create output directory
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
+    steps = int(config.get("steps", 1000))
+    if steps <= 0:
+        raise ValueError("steps must be a positive integer")
+    config["steps"] = steps
+
+    if not pdb_info.get("atoms") or not pdb_info.get("has_rna"):
+        raise ValueError(
+            "Refinement input must be a non-empty RNA PDB with ATOM records"
+        )
+    if not config.get("use_mock", False):
+        incomplete = find_incomplete_rna_residues(input_file)
+        if incomplete:
+            details = "; ".join(
+                f"{chain}:{res_num} {name} missing {', '.join(missing)}"
+                for chain, res_num, name, missing in incomplete[:5]
+            )
+            raise ValueError(
+                "Refinement input contains incomplete RNA residues: "
+                f"{details}. Complete the structure with Arena before refinement."
+            )
+
     result_data = {
         "input_info": pdb_info,
         "config": config,
         "openmm_available": OPENMM_AVAILABLE,
         "openmm_type": OPENMM_TYPE,
-        "refinement_method": None
+        "refinement_method": None,
+        "steps_completed": None
     }
 
     success = False

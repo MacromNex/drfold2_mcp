@@ -55,88 +55,39 @@ MCP_ROOT = SCRIPT_DIR.parent
 REPO_PATH = MCP_ROOT / "repo" / "DRfold2"
 
 # ==============================================================================
-# Shared Functions (import from basic_prediction if available)
+# Shared Functions
 # ==============================================================================
-try:
+if __package__:
     from .basic_prediction import (
-        load_fasta, validate_rna_sequence, setup_directories,
-        check_drfold2_availability, generate_mock_pdb
+        load_fasta,
+        validate_rna_sequence,
+        setup_directories,
+        check_drfold2_availability,
+        generate_mock_pdb,
+    )
+else:
+    from basic_prediction import (
+        load_fasta,
+        validate_rna_sequence,
+        setup_directories,
+        check_drfold2_availability,
+        generate_mock_pdb,
+    )
+
+try:
+    from drfold2_pipeline import (
+        PipelineError,
+        cluster_prediction_files,
+        run_command,
+        run_relaxation_pipeline,
     )
 except ImportError:
-    # Inline simplified versions if basic_prediction not available
-    def load_fasta(file_path: Path) -> Dict[str, str]:
-        sequences = {}
-        with open(file_path, 'r') as f:
-            header = None
-            sequence = []
-            for line in f:
-                line = line.strip()
-                if line.startswith('>'):
-                    if header:
-                        sequences[header] = ''.join(sequence)
-                    header = line[1:]
-                    sequence = []
-                else:
-                    sequence.append(line)
-            if header:
-                sequences[header] = ''.join(sequence)
-        return sequences
-
-    def validate_rna_sequence(sequence: str) -> bool:
-        valid_nucleotides = set('AUGCU')
-        return all(c.upper() in valid_nucleotides for c in sequence)
-
-    def setup_directories(output_dir: Path) -> Dict[str, Path]:
-        dirs = {
-            'output': output_dir,
-            'rets': output_dir / 'rets_dir',
-            'folds': output_dir / 'folds',
-            'relax': output_dir / 'relax'
-        }
-        for dir_path in dirs.values():
-            dir_path.mkdir(parents=True, exist_ok=True)
-        return dirs
-
-    def check_drfold2_availability() -> Dict[str, Any]:
-        status = {
-            "repo_available": REPO_PATH.exists(),
-            "model_available": False,
-            "arena_available": False,
-            "repo_path": str(REPO_PATH),
-            "available_models": []
-        }
-        if status["repo_available"]:
-            for model in DEFAULT_CONFIG["model_configs"]:
-                model_path = REPO_PATH / "model_hub" / model
-                if model_path.exists():
-                    status["available_models"].append(model)
-            status["model_available"] = len(status["available_models"]) > 0
-        return status
-
-    def generate_mock_pdb(sequence: str, output_path: Path) -> bool:
-        try:
-            pdb_lines = [
-                "HEADER    RNA STRUCTURE ENSEMBLE MOCK           01-JAN-25   MOCK",
-                "REMARK 350 MOCK ENSEMBLE STRUCTURE FOR TESTING"
-            ]
-
-            # Add random variation for ensemble diversity
-            variation = random.uniform(-1, 1)
-            atom_id = 1
-            for i, nucleotide in enumerate(sequence, 1):
-                x, y, z = i * 3.8, variation, variation * 0.5
-                pdb_lines.extend([
-                    f"ATOM  {atom_id:5d}  P     {nucleotide} A{i:4d}    {x:8.3f}{y:8.3f}{z:8.3f}  1.00 20.00           P",
-                    f"ATOM  {atom_id+1:5d}  C4'   {nucleotide} A{i:4d}    {x+1:8.3f}{y:8.3f}{z:8.3f}  1.00 20.00           C",
-                ])
-                atom_id += 2
-
-            pdb_lines.append("END")
-            with open(output_path, 'w') as f:
-                f.write('\n'.join(pdb_lines))
-            return True
-        except Exception:
-            return False
+    from .drfold2_pipeline import (
+        PipelineError,
+        cluster_prediction_files,
+        run_command,
+        run_relaxation_pipeline,
+    )
 
 # ==============================================================================
 # Ensemble-Specific Functions
@@ -262,7 +213,7 @@ def run_ensemble_prediction(
     dirs = setup_directories(output_path)
 
     # Check DRfold2 availability
-    drfold2_status = check_drfold2_availability()
+    drfold2_status = check_drfold2_availability(repo_path=REPO_PATH)
 
     result_data = {
         "sequence": sequence,
@@ -336,51 +287,66 @@ def _run_drfold2_ensemble(
     input_file: Path, dirs: Dict[str, Path], config: Dict, drfold2_status: Dict
 ) -> List[Path]:
     """Run actual DRfold2 ensemble prediction if models are available."""
-    generated_files = []
+    repo_path = Path(drfold2_status["repo_path"])
+    available_models = drfold2_status.get("available_models", [])
+    device = config["device"]
+    max_models = int(config["max_models"])
+    timeout = float(config.get("timeout", 600))
+    input_file = input_file.resolve()
 
-    try:
-        repo_path = Path(drfold2_status["repo_path"])
-        available_models = drfold2_status.get("available_models", [])
-        device = config["device"]
-        max_models = config["max_models"]
-
-        # Limit to available models
-        models_to_use = available_models[:max_models]
-
-        for i, model_config in enumerate(models_to_use):
-            print(f"Running model {i+1}/{len(models_to_use)}: {model_config}")
-
-            # Run individual model
-            dlmain = repo_path / model_config / "test_modeldir.py"
-            mdir = repo_path / "model_hub" / model_config
-            output_prefix = dirs['rets'] / f"{model_config}_"
-
-            if not dlmain.exists() or not mdir.exists():
-                continue
-
-            cmd = [
-                sys.executable, str(dlmain), device,
-                str(input_file), str(output_prefix), str(mdir)
-            ]
-
-            result = subprocess.run(
-                cmd, cwd=str(repo_path), capture_output=True,
-                text=True, timeout=config.get("timeout", 600)
+    models_to_use = available_models[:max_models]
+    for index, model_config in enumerate(models_to_use, start=1):
+        print(f"Running model {index}/{len(models_to_use)}: {model_config}")
+        inference_script = repo_path / model_config / "test_modeldir.py"
+        model_dir = repo_path / "model_hub" / model_config
+        output_prefix = dirs["rets"] / f"{model_config}_"
+        if not inference_script.is_file() or not model_dir.is_dir():
+            print(f"Warning: model files are missing for {model_config}")
+            continue
+        try:
+            run_command(
+                [
+                    sys.executable,
+                    inference_script,
+                    device,
+                    input_file,
+                    output_prefix,
+                    model_dir,
+                ],
+                cwd=repo_path,
+                timeout=timeout,
+                label=f"DRfold2 inference ({model_config})",
             )
+        except PipelineError as exc:
+            print(f"Warning: {exc}")
 
-            if result.returncode == 0:
-                # Look for generated files and create a structure
-                output_file = dirs['relax'] / f"ensemble_model_{i+1}.pdb"
-
-                # For now, generate mock since full pipeline is complex
-                if generate_mock_pdb("ENSEMBLE", output_file):
-                    generated_files.append(output_file)
-
-        return generated_files
-
-    except Exception as e:
-        print(f"Ensemble prediction failed: {e}")
+    ret_files = sorted(dirs["rets"].glob("*.ret"))
+    if not ret_files:
+        print("No DRfold2 prediction files were generated")
         return []
+
+    clusters = cluster_prediction_files(
+        repo_path, dirs["rets"], dirs["folds"], timeout
+    )
+    generated_files = []
+    for index, cluster in enumerate(clusters[:max_models], start=1):
+        try:
+            generated_files.append(
+                run_relaxation_pipeline(
+                    repo_path=repo_path,
+                    fasta_file=input_file,
+                    ret_dir=dirs["rets"],
+                    fold_dir=dirs["folds"],
+                    relax_dir=dirs["relax"],
+                    cluster=cluster,
+                    index=index,
+                    output_name=f"ensemble_model_{index}.pdb",
+                    timeout=timeout,
+                )
+            )
+        except PipelineError as exc:
+            print(f"Warning: cluster {index} failed: {exc}")
+    return generated_files
 
 # ==============================================================================
 # CLI Interface
