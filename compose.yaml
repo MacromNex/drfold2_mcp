@@ -3,6 +3,7 @@ services:
     image: drfold2-mcp:audit
     build:
       context: .
+      dockerfile: Dockerfile.audit
       network: none
     network_mode: none
     stdin_open: true

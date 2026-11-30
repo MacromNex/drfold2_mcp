@@ -1,0 +1,23 @@
+{
+  "mcp_name": "drfold2_mcp",
+  "image": "drfold2_mcp:latest",
+  "image_size": "6.33GB (2.15GB content)",
+  "gpu": false,
+  "docker_args": [],
+  "docker_volumes": [],
+  "weights_baked": ["repo/DRfold2/model_hub/RCLM/epoch_67000", "repo/DRfold2/model_hub/cfg_95|cfg_96|cfg_97|cfg_99/model_* (from https://zhanggroup.org/DRfold2/res/model_hub.tar.gz, 1.26 GB tarball)", "repo/DRfold2/Arena/Arena (pylelab/Arena @5d57cded, compiled)"],
+  "smoke_test": {"initialize": "pass", "tools_list": 13,
+                 "sync_call": {"tool": "predict_rna_structure", "result": "pass",
+                               "evidence": "30-nt test_sequence.fasta -> real cfg_95 model run (test_modeldir.py cpu, ~3 min), 7.3 KB PDB with P/C4'/N1 coarse-grained atoms, e.g. 'ATOM 1 P U A 1 -4.279 9.054 -4.556' (not the linear mock)"},
+                 "async_job": {"tool": "submit_ensemble_prediction", "result": "fail",
+                               "evidence": "job starts in-image via `mamba run -p ./env` ('Running model 1/1: cfg_95') but fails: 'Ensemble prediction failed' (tool bug, see known_issues)"}},
+  "known_issues": [
+    "Upstream install.sh URL is wrong (zhanggroup.org.com); the weights were never downloaded locally (repo/DRfold2/model_hub only had code), so local runs could not do real predictions. The image downloads from zhanggroup.org with aria2c (16 ranges; a single connection is throttled to ~120 KB/s, i.e. ~3 h).",
+    "All async tools are broken by CLI mismatches: the job manager turns output_dir into --output-dir (src/jobs/manager.py:86-89) but scripts accept --output; submit_batch_rna_prediction passes --model-config but scripts/basic_prediction.py:345 defines --model; without output_dir, scripts/ensemble_prediction.py:260 uses a relative 'ensemble_prediction' dir and then runs test_modeldir.py with cwd=repo/DRfold2 (line 366), so the relative .ret prefix resolves wrongly and the model step fails.",
+    "Even when its model step succeeds, ensemble_prediction writes generate_mock_pdb('ENSEMBLE', ...) instead of the real structure (scripts/ensemble_prediction.py:373-376, 'For now, generate mock'). basic_prediction falls back to a mock PDB only if no PDB is produced (scripts/basic_prediction.py:316-318).",
+    "predict_rna_structure returns the raw cfg_95 end-to-end model (first PDB) without DRfold2's selection/optimization/Arena refinement; the scripts hard-code device 'cpu' (DEFAULT_CONFIG) and the server never passes a device, hence a CPU-only torch build in the image.",
+    "Scripts default to cwd-relative outputs (basic_prediction.pdb, ensemble_prediction/, model_inference/); /app is world-writable in the image so they work as non-root, but such outputs stay inside the container unless an absolute mounted path is given.",
+    "Server prints to stdout (non-JSON lines); MCP clients tolerate it."
+  ],
+  "status": "success"
+}

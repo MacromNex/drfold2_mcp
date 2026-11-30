@@ -753,7 +753,7 @@ can be overridden with the variables listed under [Job Management](#job-manageme
 
 ### Containerized Audit Deployment
 
-The repository includes a minimal `Dockerfile` and `compose.yaml` for a
+The repository includes a minimal `Dockerfile.audit` and `compose.yaml` for a
 network-disabled container deployment using the host runtime environment as a
 read-only mount:
 
